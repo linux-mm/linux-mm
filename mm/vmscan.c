@@ -6843,6 +6843,7 @@ static void shrink_zones(struct zonelist *zonelist, struct scan_control *sc)
 			 */
 			if (IS_ENABLED(CONFIG_COMPACTION) &&
 			    sc->order > PAGE_ALLOC_COSTLY_ORDER &&
+			    !(sc->gfp_mask & __GFP_RETRY_MAYFAIL) &&
 			    compaction_ready(zone, sc)) {
 				sc->compaction_ready = true;
 				continue;
