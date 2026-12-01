@@ -220,11 +220,13 @@ static bool vma_seqcount_is_write_locked(unsigned int vma_seq, unsigned int mm_s
  * Returns the vma on success, NULL on failure to lock and EAGAIN if vma got
  * detached.
  *
- * IMPORTANT: RCU lock must be held upon entering the function, but upon error
- *            IT IS RELEASED. The caller must handle this correctly.
+ * RCU lock must be held, and is kept held. The function does not sleep. If the
+ * vma got attached to another mm, that mm is grabbed and returned in @drop_mm,
+ * and the caller must mmdrop() it, outside the RCU read side critical section.
  */
-static struct vm_area_struct *vma_start_read(struct mm_struct *mm,
-					     struct vm_area_struct *vma)
+static struct vm_area_struct *__vma_start_read(struct mm_struct *mm,
+					       struct vm_area_struct *vma,
+					       struct mm_struct **drop_mm)
 {
 	unsigned int vma_seq;
 	unsigned int mm_seq;
@@ -232,6 +234,7 @@ static struct vm_area_struct *vma_start_read(struct mm_struct *mm,
 	int oldcnt;
 
 	RCU_LOCKDEP_WARN(!rcu_read_lock_held(), "no rcu lock held");
+	*drop_mm = NULL;
 	/*
 	 * Check before locking. A race might cause false locked result.
 	 * We can use READ_ONCE() for the mm_lock_seq here, and don't need
@@ -241,10 +244,8 @@ static struct vm_area_struct *vma_start_read(struct mm_struct *mm,
 	 */
 	vma_seq = READ_ONCE(vma->vm_lock_seq);
 	mm_seq = READ_ONCE(mm->mm_lock_seq.sequence);
-	if (vma_seqcount_is_write_locked(vma_seq, mm_seq)) {
-		vma = NULL;
-		goto err;
-	}
+	if (vma_seqcount_is_write_locked(vma_seq, mm_seq))
+		return NULL;
 
 	/*
 	 * If VM_REFCNT_EXCLUDE_READERS_FLAG is set,
@@ -257,8 +258,7 @@ static struct vm_area_struct *vma_start_read(struct mm_struct *mm,
 	if (unlikely(!__refcount_inc_not_zero_limited_acquire(&vma->vm_refcnt, &oldcnt,
 							      VM_REFCNT_LIMIT))) {
 		/* return EAGAIN if vma got detached from under us */
-		vma = oldcnt ? NULL : ERR_PTR(-EAGAIN);
-		goto err;
+		return oldcnt ? NULL : ERR_PTR(-EAGAIN);
 	}
 
 	__vma_lockdep_acquire_read(vma);
@@ -288,13 +288,8 @@ static struct vm_area_struct *vma_start_read(struct mm_struct *mm,
 	mm_seq = raw_read_seqcount(&mm->mm_lock_seq);
 	if (unlikely(vma_seqcount_is_write_locked(vma_seq, mm_seq))) {
 		vma_refcount_put(vma);
-		vma = NULL;
-		goto err;
+		return NULL;
 	}
-
-	return vma;
-err:
-	rcu_read_unlock();
 
 	return vma;
 err_unstable:
@@ -305,14 +300,54 @@ err_unstable:
 	 * releasing vma->vm_refcnt.
 	 */
 	other_mm = vma->vm_mm; /* use a copy as vma can be freed after we drop vm_refcnt */
-
-	/* __mmdrop() is a heavy operation, do it after dropping RCU lock. */
-	rcu_read_unlock();
 	mmgrab(other_mm);
 	vma_refcount_put(vma);
-	mmdrop(other_mm);
+	/* __mmdrop() is a heavy operation, leave it to the caller. */
+	*drop_mm = other_mm;
 
 	return NULL;
+}
+
+/*
+ * As __vma_start_read(), but upon error the RCU lock IS RELEASED. The caller
+ * must handle this correctly.
+ */
+static struct vm_area_struct *vma_start_read(struct mm_struct *mm,
+					     struct vm_area_struct *vma)
+{
+	struct mm_struct *drop_mm;
+
+	vma = __vma_start_read(mm, vma, &drop_mm);
+	if (IS_ERR_OR_NULL(vma)) {
+		rcu_read_unlock();
+		if (drop_mm)
+			mmdrop(drop_mm);
+	}
+
+	return vma;
+}
+
+/**
+ * vma_start_read_rcu() - Read-lock a VMA found under RCU, staying under RCU.
+ * @mm: the mm_struct the VMA is expected to belong to
+ * @vma: the VMA, found under the RCU lock held by the caller
+ * @drop_mm: set to an mm the caller must mmdrop() after dropping its spinlocks
+ *           and leaving the RCU read side critical section, or NULL
+ *
+ * Unlike vma_start_read(), this does not leave the RCU read side critical
+ * section on failure, nor mmdrop() a recycled VMA's mm, so it may be called
+ * with a spinlock, e.g., a page table lock, held. Failures are not retried.
+ *
+ * Return: @vma read-locked, or NULL if it could not be locked or got detached.
+ * The caller must check that the VMA still covers the range it expects.
+ */
+struct vm_area_struct *vma_start_read_rcu(struct mm_struct *mm,
+					  struct vm_area_struct *vma,
+					  struct mm_struct **drop_mm)
+{
+	vma = __vma_start_read(mm, vma, drop_mm);
+
+	return IS_ERR(vma) ? NULL : vma;
 }
 
 /*
