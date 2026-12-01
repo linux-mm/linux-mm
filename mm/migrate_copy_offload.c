@@ -6,6 +6,7 @@
 #include <linux/migrate_copy_offload.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/sched/mm.h>
 #include <linux/slab.h>
 #include <linux/srcu.h>
 #include <linux/static_call.h>
@@ -121,11 +122,19 @@ EXPORT_SYMBOL_GPL(migrate_offload_reason_mask_format);
 int migrate_offload_batch_copy(struct list_head *dst_batch,
 		struct list_head *src_batch, unsigned int nr_batch)
 {
+	unsigned int nofs;
 	int idx, rc;
 
+	/*
+	 * The batch's folios are locked. An allocation of the provider's
+	 * that reclaims could prune an inode whose truncate then waits for
+	 * one of them: no filesystem reclaim from here.
+	 */
+	nofs = memalloc_nofs_save();
 	idx = srcu_read_lock(&migrate_offload_srcu);
 	rc = static_call(migrate_offload_batch_copy_fn)(dst_batch, src_batch, nr_batch);
 	srcu_read_unlock(&migrate_offload_srcu, idx);
+	memalloc_nofs_restore(nofs);
 	return rc;
 }
 
