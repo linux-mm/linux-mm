@@ -3715,41 +3715,149 @@ static inline bool should_skip_vma(struct vm_area_struct *vma,
 	return !mapping->a_ops->read_folio;
 }
 
-static int test_walk_skip_vma(unsigned long start, unsigned long end,
-			      struct mm_walk *args)
+/*
+ * Continue @vmi and lock the first VMA in [@addr, @limit) (0: no limit) that
+ * passes should_skip_vma_flags(), skipping VMAs whose lock cannot be taken.
+ *
+ * vm_flags is read without the VMA lock: vm_area_cachep is
+ * SLAB_TYPESAFE_BY_RCU, so the read is safe under RCU, and a stale value at
+ * worst skips a VMA in this walk.
+ *
+ * Return the VMA locked, which the caller checks with should_skip_vma(), or
+ * NULL. On NULL, *drop_mm may be set to an mm the caller must mmdrop() outside
+ * RCU; @vmi is already reset to continue after it.
+ *
+ * Context: RCU read side critical section. Does not sleep.
+ */
+static struct vm_area_struct *walk_trylock_next_vma_rcu(struct mm_struct *mm,
+							struct vma_iterator *vmi,
+							unsigned long addr,
+							unsigned long limit,
+							struct mm_struct **drop_mm)
 {
-	return should_skip_vma(args->vma, args->private);
+	struct vm_area_struct *vma, *locked;
+	unsigned long next;
+	vma_flags_t flags;
+
+	*drop_mm = NULL;
+
+	while ((vma = vma_find(vmi, limit ? limit : ULONG_MAX))) {
+		/* unlocked, may be stale; only the first flags word is read */
+		flags = legacy_to_vma_flags(data_race(READ_ONCE(vma->vm_flags)));
+		if (should_skip_vma_flags(&flags))
+			continue;
+
+		next = vma_iter_end(vmi);
+		locked = vma_start_read_rcu(mm, vma, drop_mm);
+		if (!locked) {
+			if (unlikely(*drop_mm)) {
+				vma_iter_set(vmi, next);
+				return NULL;
+			}
+			continue;
+		}
+
+		/* stable now, but it may have changed since it was found */
+		if (likely(locked->vm_end > addr &&
+			   (!limit || locked->vm_start < limit))) {
+			/* it may have shrunk or grown: resync @vmi */
+			if (unlikely(vma_iter_end(vmi) != locked->vm_end))
+				vma_iter_set(vmi, locked->vm_end);
+			return locked;
+		}
+
+		vma_end_read(locked);
+	}
+
+	return NULL;
 }
 
 /*
- * Some userspace memory allocators map many single-page VMAs. Instead of
- * returning back to the PGD table for each of such VMAs, finish an entire PMD
- * table to reduce zigzags and improve cache performance.
+ * Lock the first walkable VMA in [@addr, @limit) (0: no limit), or return NULL.
+ *
+ * Each VMA locked takes over walk->locked_vma, locked before the previous one
+ * is released. With @limit set, it lies in the page table bounded by @limit,
+ * so the table stays pinned. On return walk->locked_vma may be a skipped VMA.
+ *
+ * Context: no page table lock held, outside any RCU read side critical section.
  */
-static bool get_next_vma(unsigned long mask, unsigned long size, struct mm_walk *args,
-			 unsigned long *vm_start, unsigned long *vm_end)
+static struct vm_area_struct *walk_trylock_next_vma(struct mm_struct *mm,
+						    struct lru_gen_mm_walk *walk,
+						    unsigned long addr,
+						    unsigned long limit)
 {
+	VMA_ITERATOR(vmi, mm, addr);
+	struct vm_area_struct *vma;
+	struct mm_struct *drop_mm;
+
+	rcu_read_lock();
+	for (;;) {
+		vma = walk_trylock_next_vma_rcu(mm, &vmi, addr, limit, &drop_mm);
+		if (!vma) {
+			if (likely(!drop_mm))
+				break;
+
+			rcu_read_unlock();
+			mmdrop(drop_mm);
+			rcu_read_lock();
+			continue;
+		}
+
+		if (walk->locked_vma)
+			vma_end_read(walk->locked_vma);
+		walk->locked_vma = vma;
+
+		if (!should_skip_vma(vma, walk))
+			break;
+	}
+	rcu_read_unlock();
+
+	return vma;
+}
+
+/*
+ * Hand the VMA lock off to the next walkable VMA in the page table containing
+ * *vm_start, bounded by @mask, without walking down from the PGD again.
+ *
+ * Upper level tables stay valid: they are freed only once no VMA maps them, and
+ * the VMA held lies within them. retract_page_tables() may free PTE tables
+ * without any VMA lock, so walk_pte_range() revalidates the PMD entry.
+ *
+ * Return true with walk->locked_vma and args->vma set to the next VMA and
+ * *vm_start, *vm_end set to its range here. Otherwise return false, with them
+ * set to the VMA still held.
+ */
+static bool get_next_vma(unsigned long mask, unsigned long size,
+			 struct mm_walk *args, unsigned long *vm_start,
+			 unsigned long *vm_end)
+{
+	struct lru_gen_mm_walk *walk = args->private;
+	struct vm_area_struct *next = walk->locked_vma;
 	unsigned long start = round_up(*vm_end, size);
-	unsigned long end = (start | ~mask) + 1;
-	VMA_ITERATOR(vmi, args->mm, start);
+	unsigned long end = (*vm_start | ~mask) + 1;
 
 	VM_WARN_ON_ONCE(mask & size);
+	VM_WARN_ON_ONCE(!next || next != args->vma);
+
+	/* this page table is already fully covered */
+	if (end && start >= end)
+		return false;
+
 	VM_WARN_ON_ONCE((start & mask) != (*vm_start & mask));
 
-	for_each_vma(vmi, args->vma) {
-		if (end && end <= args->vma->vm_start)
+	/* keep walking a VMA left locked below, unless it was skipped */
+	if (next->vm_end <= start || should_skip_vma(next, walk)) {
+		next = walk_trylock_next_vma(args->mm, walk,
+					     max(start, next->vm_end), end);
+		args->vma = walk->locked_vma;
+		if (!next)
 			return false;
-
-		if (should_skip_vma(args->vma, args->private))
-			continue;
-
-		*vm_start = max(start, args->vma->vm_start);
-		*vm_end = min(end - 1, args->vma->vm_end - 1) + 1;
-
-		return true;
 	}
 
-	return false;
+	*vm_start = max(start, next->vm_start);
+	*vm_end = min(end - 1, next->vm_end - 1) + 1;
+
+	return true;
 }
 
 static unsigned long get_pte_pfn(pte_t pte, struct vm_area_struct *vma, unsigned long addr,
@@ -3869,6 +3977,7 @@ static bool walk_pte_range(pmd_t *pmd, unsigned long start, unsigned long end,
 	unsigned int nr;
 	pmd_t pmdval;
 
+remap:
 	pte = pte_offset_map_rw_nolock(args->mm, pmd, start & PMD_MASK, &pmdval, &ptl);
 	if (!pte)
 		return false;
@@ -3884,7 +3993,6 @@ static bool walk_pte_range(pmd_t *pmd, unsigned long start, unsigned long end,
 	}
 
 	lazy_mmu_mode_enable();
-restart:
 	for (i = pte_index(start), addr = start; addr != end; i += nr, addr += nr * PAGE_SIZE) {
 		unsigned long pfn;
 		struct folio *folio;
@@ -3932,11 +4040,16 @@ restart:
 	walk_update_folio(walk, args->vma, walk->lruvec, last, dirty);
 	last = NULL;
 
-	if (i < PTRS_PER_PTE && get_next_vma(PMD_MASK, PAGE_SIZE, args, &start, &end))
-		goto restart;
-
 	lazy_mmu_mode_disable();
 	pte_unmap_unlock(pte, ptl);
+
+	/*
+	 * Hand the VMA lock off to the next VMA in this PTE table. The table
+	 * may be retracted while the PTE lock is not held: map it again.
+	 */
+	if (i < PTRS_PER_PTE &&
+	    get_next_vma(PMD_MASK, PAGE_SIZE, args, &start, &end))
+		goto remap;
 
 	return suitable_to_scan(total, young);
 }
@@ -4027,6 +4140,15 @@ done:
 	*first = -1;
 }
 
+/*
+ * The walk pins mm_users, so if it holds the last reference, the mm is
+ * exiting and only waits for the walk to drop it: stop as soon as possible.
+ */
+static __always_inline bool walk_mm_exiting(struct mm_struct *mm)
+{
+	return atomic_read(&mm->mm_users) <= 1;
+}
+
 static void walk_pmd_range(pud_t *pud, unsigned long start, unsigned long end,
 			   struct mm_walk *args)
 {
@@ -4049,11 +4171,16 @@ static void walk_pmd_range(pud_t *pud, unsigned long start, unsigned long end,
 	 */
 	pmd = pmd_offset(pud, start & PUD_MASK);
 restart:
-	/* walk_pte_range() may call get_next_vma() */
+	/* walk_pte_range() may hand args->vma off to a later VMA */
 	vma = args->vma;
 	for (i = pmd_index(start), addr = start; addr != end; i++, addr = next) {
-		pmd_t val = pmdp_get_lockless(pmd + i);
+		pmd_t val;
 
+		/* the mm is exiting: stop before the next PTE table */
+		if (walk_mm_exiting(args->mm))
+			break;
+
+		val = pmdp_get_lockless(pmd + i);
 		next = pmd_addr_end(addr, end);
 
 		if (!pmd_present(val) || is_huge_zero_pmd(val)) {
@@ -4085,6 +4212,13 @@ restart:
 
 		walk->mm_stats[MM_NONLEAF_FOUND]++;
 
+		/*
+		 * walk_pte_range() may release @vma on its last entry: flush
+		 * the PMD batch, which uses @vma, first.
+		 */
+		if (next == end)
+			walk_pmd_range_locked(pud, -1, vma, args, bitmap, &first);
+
 		if (!walk_pte_range(pmd + i, addr, next, args))
 			continue;
 
@@ -4094,9 +4228,14 @@ restart:
 		update_bloom_filter(mm_state, walk->seq + 1, pmd + i);
 	}
 
+	/*
+	 * Flush the rest. If the last walk_pte_range() handed @vma off, the
+	 * batch was flushed before it, so @vma is not used.
+	 */
 	walk_pmd_range_locked(pud, -1, vma, args, bitmap, &first);
 
-	if (i < PTRS_PER_PMD && get_next_vma(PUD_MASK, PMD_SIZE, args, &start, &end))
+	if (i < PTRS_PER_PMD && !walk_mm_exiting(args->mm) &&
+	    get_next_vma(PUD_MASK, PMD_SIZE, args, &start, &end))
 		goto restart;
 }
 
@@ -4123,13 +4262,15 @@ restart:
 
 		walk_pmd_range(pud + i, addr, next, args);
 
-		if (need_resched() || walk->batched >= MAX_LRU_BATCH) {
+		if (need_resched() || walk->batched >= MAX_LRU_BATCH ||
+		    walk_mm_exiting(args->mm)) {
 			end = (addr | ~PUD_MASK) + 1;
 			goto done;
 		}
 	}
 
-	if (i < PTRS_PER_PUD && get_next_vma(P4D_MASK, PUD_SIZE, args, &start, &end))
+	if (i < PTRS_PER_PUD && !walk_mm_exiting(args->mm) &&
+	    get_next_vma(P4D_MASK, PUD_SIZE, args, &start, &end))
 		goto restart;
 
 	end = round_up(end, P4D_SIZE);
@@ -4142,39 +4283,97 @@ done:
 	return -EAGAIN;
 }
 
-static void walk_mm(struct mm_struct *mm, struct lru_gen_mm_walk *walk)
+static const struct mm_walk_ops vma_walk_ops = {
+	.p4d_entry = walk_pud_range,
+	.walk_lock = PGWALK_VMA_RDLOCK_VERIFY,
+};
+
+static void walk_unlock_vma(struct lru_gen_mm_walk *walk)
 {
-	static const struct mm_walk_ops mm_walk_ops = {
-		.test_walk = test_walk_skip_vma,
-		.p4d_entry = walk_pud_range,
-		.walk_lock = PGWALK_RDLOCK,
-	};
-	int err;
+	if (walk->locked_vma) {
+		vma_end_read(walk->locked_vma);
+		walk->locked_vma = NULL;
+	}
+}
+
+/*
+ * Walk @mm under per-VMA locks. Each round starts from one locked VMA and may
+ * hand the lock off to later VMAs sharing a page table with it. VMAs that
+ * cannot be locked are skipped. No lock is held between rounds, which is where
+ * cond_resched() and batch flushes happen.
+ */
+static void walk_mm_per_vma(struct mm_struct *mm, struct lru_gen_mm_walk *walk)
+{
 	struct lruvec *lruvec = walk->lruvec;
+	unsigned long addr = walk->next_addr;
+	struct vm_area_struct *vma;
 
-	walk->next_addr = FIRST_USER_ADDRESS;
+	VM_WARN_ON_ONCE(walk->locked_vma);
 
-	do {
+	while (addr < ULONG_MAX) {
+		unsigned long start;
+		int err;
+
 		DEFINE_MAX_SEQ(lruvec);
-
-		err = -EBUSY;
 
 		/* another thread might have called inc_max_seq() */
 		if (walk->seq != max_seq)
 			break;
 
-		/* the caller might be holding the lock for write */
-		if (mmap_read_trylock(mm)) {
-			err = walk_page_range(mm, walk->next_addr, ULONG_MAX, &mm_walk_ops, walk);
+		/* all users are gone: let mmput_async() tear @mm down */
+		if (walk_mm_exiting(mm))
+			break;
 
-			mmap_read_unlock(mm);
+		vma = walk_trylock_next_vma(mm, walk, addr, 0);
+		if (!vma) {
+			/* the lock may have been handed off to a skipped VMA */
+			walk_unlock_vma(walk);
+			break;
 		}
 
+		start = max(addr, vma->vm_start);
+		walk->next_addr = start;
+
+		err = walk_page_range_vma(vma, start, vma->vm_end,
+					  &vma_walk_ops, walk);
+
+		/*
+		 * Resume where a round cut short stopped, else past the last VMA
+		 * walked, to which the lock may have been handed off.
+		 */
+		if (err == -EAGAIN && walk->next_addr > start)
+			addr = walk->next_addr;
+		else
+			addr = walk->locked_vma->vm_end;
+
+		/* a writer waiting for this lock holds mmap_lock for write */
+		walk_unlock_vma(walk);
+
+		/* flush after each page table walk */
 		if (walk->batched)
 			reset_batch_size(walk);
 
 		cond_resched();
-	} while (err == -EAGAIN);
+	}
+}
+
+static void walk_mm(struct mm_struct *mm, struct lru_gen_mm_walk *walk)
+{
+	DEFINE_MAX_SEQ(walk->lruvec);
+
+	if (walk->seq != max_seq)
+		return;
+
+	walk->next_addr = FIRST_USER_ADDRESS;
+
+	/* pin the VMA tree: exit_mmap() frees its nodes without RCU */
+	if (!mmget_not_zero(mm))
+		return;
+
+	walk_mm_per_vma(mm, walk);
+
+	/* might be the last user: don't run exit_mmap() in reclaim */
+	mmput_async(mm);
 }
 
 static struct lru_gen_mm_walk *set_mm_walk(struct pglist_data *pgdat, bool force_alloc)
