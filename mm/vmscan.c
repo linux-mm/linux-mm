@@ -3663,22 +3663,33 @@ static void reset_batch_size(struct lru_gen_mm_walk *walk)
 	lruvec_unlock_irq(lruvec);
 }
 
-static int should_skip_vma(unsigned long start, unsigned long end, struct mm_walk *args)
+/* The checks of should_skip_vma() that only need the VMA flags. */
+static inline bool should_skip_vma_flags(const vma_flags_t *flags)
+{
+	if (!vma_flags_test_any_mask(flags, VMA_ACCESS_FLAGS))
+		return true;
+
+	if (vma_flags_is_hugetlb(flags))
+		return true;
+
+	/* the flags half of vma_has_recency() */
+	if (vma_flags_test_any(flags, VMA_SEQ_READ_BIT, VMA_RAND_READ_BIT))
+		return true;
+
+	return vma_flags_test(flags, VMA_LOCKED_BIT) ||
+	       !vma_flags_is_mm_backed(flags);
+}
+
+static inline bool should_skip_vma(struct vm_area_struct *vma,
+				   struct lru_gen_mm_walk *walk)
 {
 	struct address_space *mapping;
-	struct vm_area_struct *vma = args->vma;
-	struct lru_gen_mm_walk *walk = args->private;
 
-	if (!vma_is_accessible(vma))
+	if (should_skip_vma_flags(&vma->flags))
 		return true;
 
-	if (vma_is_hugetlb(vma))
-		return true;
-
-	if (!vma_has_recency(vma))
-		return true;
-
-	if (vma_test(vma, VMA_LOCKED_BIT) || !vma_is_mm_backed(vma))
+	/* the vm_file half of vma_has_recency() */
+	if (vma->vm_file && (vma->vm_file->f_mode & FMODE_NOREUSE))
 		return true;
 
 	if (vma == get_gate_vma(vma->vm_mm))
@@ -3704,6 +3715,12 @@ static int should_skip_vma(unsigned long start, unsigned long end, struct mm_wal
 	return !mapping->a_ops->read_folio;
 }
 
+static int test_walk_skip_vma(unsigned long start, unsigned long end,
+			      struct mm_walk *args)
+{
+	return should_skip_vma(args->vma, args->private);
+}
+
 /*
  * Some userspace memory allocators map many single-page VMAs. Instead of
  * returning back to the PGD table for each of such VMAs, finish an entire PMD
@@ -3723,7 +3740,7 @@ static bool get_next_vma(unsigned long mask, unsigned long size, struct mm_walk 
 		if (end && end <= args->vma->vm_start)
 			return false;
 
-		if (should_skip_vma(args->vma->vm_start, args->vma->vm_end, args))
+		if (should_skip_vma(args->vma, args->private))
 			continue;
 
 		*vm_start = max(start, args->vma->vm_start);
@@ -4128,7 +4145,7 @@ done:
 static void walk_mm(struct mm_struct *mm, struct lru_gen_mm_walk *walk)
 {
 	static const struct mm_walk_ops mm_walk_ops = {
-		.test_walk = should_skip_vma,
+		.test_walk = test_walk_skip_vma,
 		.p4d_entry = walk_pud_range,
 		.walk_lock = PGWALK_RDLOCK,
 	};
