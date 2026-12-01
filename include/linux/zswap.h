@@ -36,6 +36,9 @@ void zswap_folio_swapin(struct folio *folio);
 bool zswap_is_enabled(void);
 bool zswap_never_enabled(void);
 bool zswap_is_present(swp_entry_t entry, unsigned int nr);
+bool zswap_is_writeback_folio(struct folio *folio);
+void *zswap_get_and_clear_writeback_shadow(struct folio *folio);
+void zswap_swapin_writeback_folio(struct folio *folio);
 #else
 
 struct zswap_lruvec_state {};
@@ -77,6 +80,20 @@ static inline bool zswap_never_enabled(void)
 static inline bool zswap_is_present(swp_entry_t entry, unsigned int nr)
 {
 	return false;
+}
+
+static inline bool zswap_is_writeback_folio(struct folio *folio)
+{
+	return false;
+}
+
+static inline void *zswap_get_and_clear_writeback_shadow(struct folio *folio)
+{
+	return NULL;
+}
+
+static inline void zswap_swapin_writeback_folio(struct folio *folio)
+{
 }
 
 #endif
