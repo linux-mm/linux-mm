@@ -1743,9 +1743,33 @@ static int migrate_hugetlbs(struct list_head *from, new_folio_t get_new_folio,
 
 static bool folio_can_batch_copy(struct folio *folio)
 {
+	struct address_space *mapping;
+
 	/* movable_ops pages have a separate migration path */
 	if (unlikely(page_has_movable_ops(&folio->page)))
 		return false;
+
+	/*
+	 * Buffer heads are written through without a folio reference, and
+	 * __buffer_migrate_folio() keeps such writers out only in the move
+	 * phase, after a batched copy would already have run. Other users
+	 * of folio->private have migrate_folio() callbacks with checks of
+	 * their own that a copy made ahead of them would bypass as well.
+	 */
+	if (folio_has_attached_private(folio))
+		return false;
+
+	mapping = folio_mapping(folio);
+	if (mapping) {
+		const struct address_space_operations *a_ops = mapping->a_ops;
+
+		if (a_ops->migrate_folio &&
+		    a_ops->migrate_folio != migrate_folio &&
+		    a_ops->migrate_folio != filemap_migrate_folio &&
+		    a_ops->migrate_folio != buffer_migrate_folio &&
+		    a_ops->migrate_folio != buffer_migrate_folio_norefs)
+			return false;
+	}
 
 	/*
 	 * Only batch when refcount matches the expected refcount.
