@@ -515,6 +515,9 @@ static inline void vma_mark_detached(struct vm_area_struct *vma)
 
 struct vm_area_struct *lock_vma_under_rcu(struct mm_struct *mm,
 					  unsigned long address);
+struct vm_area_struct *vma_start_read_rcu(struct mm_struct *mm,
+					  struct vm_area_struct *vma,
+					  struct mm_struct **drop_mm);
 
 static inline void vma_rcu_iter_init(struct vma_rcu_iter *rvmi,
 		struct mm_struct *mm, struct vma_iterator *vmi,
