@@ -604,6 +604,13 @@ void swap_writeback_dropbehind_folio(struct folio *folio)
 		/* Raced: the folio is now owned by the swapin; put it back. */
 		folio_clear_dropbehind(folio);
 		folio_add_lru(folio);
+		/*
+		 * The extra reference is usually a swapin waiting for the folio
+		 * lock, which then activates the folio if its refault is
+		 * recent. It can only move a folio on the LRU, not one still
+		 * in this CPU's batch: drain it.
+		 */
+		lru_add_drain();
 	}
 
 	mem_cgroup_put(memcg);
