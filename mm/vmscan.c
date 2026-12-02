@@ -2785,6 +2785,11 @@ static bool should_clear_pmd_young(void)
 #define min_type(swappiness) (!(swappiness))
 #define max_type(swappiness) ((swappiness) < SWAPPINESS_ANON_ONLY)
 
+static inline bool is_type_evictable(int type, int swappiness)
+{
+	return type >= min_type(swappiness) && type <= max_type(swappiness);
+}
+
 #define evictable_min_seq(min_seq, swappiness)				\
 	min((min_seq)[min_type(swappiness)], (min_seq)[max_type(swappiness)])
 
@@ -3257,47 +3262,72 @@ static void __noipa read_ctrl_pos(struct lruvec *lruvec, int type, int tier_min,
 	}
 }
 
-static void reset_ctrl_pos(struct lruvec *lruvec, int type, bool carryover)
+/*
+ * Fold the retiring generation's controller statistics into the running
+ * exponential moving average. Called when evicting an old generation
+ * (from inc_min_seq and try_to_inc_min_seq).
+ *
+ * With NR_HIST_GENS==1, the single slot must also be cleared for reuse.
+ */
+static void lru_gen_update_ctrl(struct lruvec *lruvec, int type)
 {
-	int hist, tier;
+	int tier;
 	struct lru_gen_folio *lrugen = &lruvec->lrugen;
-	bool clear = carryover ? NR_HIST_GENS == 1 : NR_HIST_GENS > 1;
-	unsigned long seq = carryover ? lrugen->min_seq[type] : lrugen->max_seq + 1;
+	int hist_idx = lru_hist_from_seq(lrugen->min_seq[type]);
 
 	lockdep_assert_held(&lruvec->lru_lock);
 
-	if (!carryover && !clear)
-		return;
-
-	hist = lru_hist_from_seq(seq);
-
 	for (tier = 0; tier < MAX_NR_TIERS; tier++) {
-		if (carryover) {
-			unsigned long sum;
+		unsigned long sum;
 
-			sum = lrugen->avg_refaulted[type][tier] +
-			      atomic_long_read(&lrugen->refaulted[hist][type][tier]);
-			WRITE_ONCE(lrugen->avg_refaulted[type][tier], sum / 2);
+		sum = lrugen->avg_refaulted[type][tier] +
+		      atomic_long_read(&lrugen->refaulted[hist_idx][type][tier]);
+		WRITE_ONCE(lrugen->avg_refaulted[type][tier], sum / 2);
 
-			sum = lrugen->avg_total[type][tier] +
-			      lrugen->protected[hist][type][tier] +
-			      atomic_long_read(&lrugen->evicted[hist][type][tier]);
-			WRITE_ONCE(lrugen->avg_total[type][tier], sum / 2);
-		}
+		sum = lrugen->avg_total[type][tier] +
+		      lrugen->protected[hist_idx][type][tier] +
+		      atomic_long_read(&lrugen->evicted[hist_idx][type][tier]);
+		WRITE_ONCE(lrugen->avg_total[type][tier], sum / 2);
 
-		if (clear) {
-			atomic_long_set(&lrugen->refaulted[hist][type][tier], 0);
-			atomic_long_set(&lrugen->evicted[hist][type][tier], 0);
-			WRITE_ONCE(lrugen->protected[hist][type][tier], 0);
+		if (NR_HIST_GENS == 1) {
+			atomic_long_set(&lrugen->refaulted[hist_idx][type][tier], 0);
+			atomic_long_set(&lrugen->evicted[hist_idx][type][tier], 0);
+			WRITE_ONCE(lrugen->protected[hist_idx][type][tier], 0);
 		}
 	}
 }
 
-static bool positive_ctrl_err(struct ctrl_pos *sp, struct ctrl_pos *pv)
+/*
+ * Clear the controller statistics slot for the upcoming new generation.
+ * Called when opening a new generation (from inc_max_seq).
+ *
+ * With NR_HIST_GENS==1, there is nothing to do — the single slot was
+ * already cleared by lru_gen_update_ctrl().
+ */
+static void lru_gen_reset_ctrl(struct lruvec *lruvec, int type)
+{
+	int tier;
+	struct lru_gen_folio *lrugen = &lruvec->lrugen;
+	int hist_idx = lru_hist_from_seq(lrugen->max_seq + 1);
+
+	lockdep_assert_held(&lruvec->lru_lock);
+
+	if (NR_HIST_GENS == 1)
+		return;
+
+	for (tier = 0; tier < MAX_NR_TIERS; tier++) {
+		atomic_long_set(&lrugen->refaulted[hist_idx][type][tier], 0);
+		atomic_long_set(&lrugen->evicted[hist_idx][type][tier], 0);
+		WRITE_ONCE(lrugen->protected[hist_idx][type][tier], 0);
+	}
+}
+
+static bool should_reclaim(struct ctrl_pos *sp, struct ctrl_pos *pv)
 {
 	/*
-	 * Return true if the PV has a limited number of refaults or a lower
-	 * refaulted/total than the SP.
+	 * Return true if the candidate (PV) is worth reclaiming: it has a
+	 * limited number of refaults, or a lower refaulted/total than the
+	 * current position (SP).
 	 */
 	return pv->refaulted < MIN_LRU_BATCH ||
 	       pv->refaulted * (sp->total + MIN_LRU_BATCH) * sp->gain <=
@@ -3976,13 +4006,9 @@ static bool inc_min_seq(struct lruvec *lruvec, int type, int swappiness)
 	int new_gen, old_gen = lru_gen_from_seq(lrugen->min_seq[type]);
 	int target_gen = (old_gen + 1) % MAX_NR_GENS;
 
-	/* For file type, skip the check if swappiness is anon only */
-	if (type && (swappiness == SWAPPINESS_ANON_ONLY))
-		goto done;
-
-	/* For anon type, skip the check if swappiness is zero (file only) */
-	if (!type && !swappiness)
-		goto done;
+	/* A type that isn't being reclaimed needs no rotation */
+	if (!is_type_evictable(type, swappiness))
+		goto advance;
 
 	VM_WARN_ON_ONCE(get_nr_gens(lruvec, type) != MAX_NR_GENS);
 	VM_WARN_ON_ONCE(lru_gen_is_active(lruvec, old_gen) !=
@@ -4042,8 +4068,8 @@ static bool inc_min_seq(struct lruvec *lruvec, int type, int swappiness)
 		if (!remaining)
 			return false;
 	}
-done:
-	reset_ctrl_pos(lruvec, type, true);
+advance:
+	lru_gen_update_ctrl(lruvec, type);
 	WRITE_ONCE(lrugen->min_seq[type], lrugen->min_seq[type] + 1);
 
 	return true;
@@ -4109,7 +4135,7 @@ static void try_to_inc_min_seq(struct lruvec *lruvec, int swappiness)
 		if (min_seq[type] <= lrugen->min_seq[type])
 			continue;
 
-		reset_ctrl_pos(lruvec, type, true);
+		lru_gen_update_ctrl(lruvec, type);
 		WRITE_ONCE(lrugen->min_seq[type], min_seq[type]);
 	}
 }
@@ -4168,7 +4194,7 @@ restart:
 	}
 
 	for (type = 0; type < ANON_AND_FILE; type++)
-		reset_ctrl_pos(lruvec, type, false);
+		lru_gen_reset_ctrl(lruvec, type);
 
 	WRITE_ONCE(lrugen->timestamps[next], jiffies);
 	/* make sure preceding modifications appear */
@@ -4841,7 +4867,6 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 	int sorted = 0;
 	int scanned = 0;
 	int isolated = 0;
-	int skipped = 0;
 	int gen, max_gen;
 	unsigned long seq;
 	unsigned long remaining = nr_to_scan;
@@ -4875,7 +4900,7 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 	/* Scan eligible zones in descending order. */
 	for (zone_idx = sc->reclaim_idx; zone_idx >= 0; zone_idx--) {
 		LIST_HEAD(moved);
-		int skipped_zone = 0;
+		int isolate_failed = 0;
 		struct zone *zone = &pgdat->node_zones[zone_idx];
 		struct list_head *head = &lrugen->folios[gen][type][zone_idx];
 
@@ -4899,18 +4924,15 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 				isolated += delta;
 			} else {
 				list_move(&folio->lru, &moved);
-				skipped_zone += delta;
+				isolate_failed += delta;
 			}
 
-			if (!--remaining || max(isolated, skipped_zone) >= MIN_LRU_BATCH)
+			if (!--remaining || max(isolated, isolate_failed) >= MIN_LRU_BATCH)
 				break;
 		}
 
-		if (skipped_zone) {
+		if (isolate_failed)
 			list_splice(&moved, head);
-			__count_zid_vm_events(PGSCAN_SKIP, zone_idx, skipped_zone);
-			skipped += skipped_zone;
-		}
 
 		if (!remaining || isolated >= MIN_LRU_BATCH)
 			break;
@@ -4921,10 +4943,10 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 	mod_lruvec_state(lruvec, PGREFILL, sorted);
 	mod_lruvec_state(lruvec, PGSCAN_ANON + type, isolated);
 	trace_mm_vmscan_lru_isolate(sc, nr_to_scan,
-				    scanned, skipped, isolated,
+				    scanned, 0, isolated,
 				    type ? LRU_INACTIVE_FILE : LRU_INACTIVE_ANON);
 	trace_mm_mglru_scan_folios(lruvec, sc, nr_to_scan, scanned, sorted,
-				   skipped, isolated, type, tier);
+				   0, isolated, type, tier);
 
 	*isolatedp = isolated;
 	return scanned;
@@ -4943,7 +4965,7 @@ static int get_tier_idx(struct lruvec *lruvec, int type)
 	read_ctrl_pos(lruvec, type, LRU_TIER_MIN, LRU_TIER_MIN, 2, &sp);
 	for (tier = LRU_TIER_MIN + 1; tier <= LRU_TIER_MAX; tier++) {
 		read_ctrl_pos(lruvec, type, tier, tier, 3, &pv);
-		if (!positive_ctrl_err(&sp, &pv))
+		if (!should_reclaim(&sp, &pv))
 			break;
 	}
 
