@@ -25,7 +25,7 @@ static inline void sparse_init_one_section(struct mem_section *ms,
 {
 	unsigned long coded_mem_map;
 
-	BUILD_BUG_ON(SECTION_MAP_LAST_BIT > PFN_SECTION_SHIFT);
+	BUILD_BUG_ON(SECTION_MAP_LAST_BIT > PFN_SECTION_SHIFT_MIN);
 	VM_WARN_ON_ONCE(section_nr > __highest_used_section_nr);
 
 	/*
