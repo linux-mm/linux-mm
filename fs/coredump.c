@@ -1442,7 +1442,7 @@ static void dump_end_record(struct coredump_params *cprm)
 
 static bool __dump_skip(struct coredump_params *cprm, size_t nr)
 {
-	static char zeroes[PAGE_SIZE];
+	static char zeroes[PAGE_SIZE_MIN];
 	struct file *file = cprm->file;
 
 	if (dump_sparse(cprm)) {
@@ -1460,7 +1460,7 @@ static bool __dump_skip(struct coredump_params *cprm, size_t nr)
 	}
 
 	while (nr) {
-		size_t chunk = min_t(size_t, nr, PAGE_SIZE);
+		size_t chunk = min_t(size_t, nr, PAGE_SIZE_MIN);
 
 		if (!__dump_emit(cprm, zeroes, chunk))
 			return false;
