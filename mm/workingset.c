@@ -536,16 +536,8 @@ bool workingset_test_recent(void *shadow, bool file, bool *workingset,
 	return refault_distance <= workingset_size;
 }
 
-/**
- * workingset_refault - Evaluate the refault of a previously evicted folio.
- * @folio: The freshly allocated replacement folio.
- * @shadow: Shadow entry of the evicted folio.
- *
- * Calculates and evaluates the refault distance of the previously
- * evicted folio in the context of the node and the memcg whose memory
- * pressure caused the eviction.
- */
-void workingset_refault(struct folio *folio, void *shadow)
+static void __workingset_refault(struct folio *folio, void *shadow,
+				 bool lru_managed)
 {
 	bool file = folio_is_file_lru(folio);
 	struct mem_cgroup *memcg;
@@ -557,6 +549,14 @@ void workingset_refault(struct folio *folio, void *shadow)
 
 	if (lru_gen_enabled()) {
 		lru_gen_refault(folio, shadow);
+		/*
+		 * folio_add_lru() activates a workingset folio added in the
+		 * fault: one already added has to be moved instead.
+		 */
+		if (lru_managed && lru_gen_in_fault() &&
+		    !(current->flags & PF_MEMALLOC) &&
+		    folio_test_workingset(folio))
+			folio_activate(folio);
 		return;
 	}
 
@@ -577,7 +577,14 @@ void workingset_refault(struct folio *folio, void *shadow)
 	if (!workingset_test_recent(shadow, file, &workingset, true))
 		goto out;
 
-	folio_set_active(folio);
+	/*
+	 * Setting PG_active on a folio already on the LRU would leave the flag
+	 * disagreeing with the list it is on: move it instead.
+	 */
+	if (lru_managed)
+		folio_activate(folio);
+	else
+		folio_set_active(folio);
 	workingset_age_nonresident(lruvec, nr);
 	mod_lruvec_state(lruvec, WORKINGSET_ACTIVATE_BASE + file, nr);
 
@@ -588,6 +595,41 @@ void workingset_refault(struct folio *folio, void *shadow)
 	}
 out:
 	mem_cgroup_put(memcg);
+}
+
+/**
+ * workingset_refault - Evaluate the refault of a previously evicted folio.
+ * @folio: The freshly allocated replacement folio.
+ * @shadow: Shadow entry of the evicted folio.
+ *
+ * Calculates and evaluates the refault distance of the previously
+ * evicted folio in the context of the node and the memcg whose memory
+ * pressure caused the eviction.
+ *
+ * Context: @folio must be locked and not on the LRU yet, the caller adds
+ * it with folio_add_lru() afterwards.
+ */
+void workingset_refault(struct folio *folio, void *shadow)
+{
+	__workingset_refault(folio, shadow, false);
+}
+
+/**
+ * workingset_refault_lru_managed - Evaluate the refault of a previously
+ * evicted folio that is already on the LRU.
+ * @folio: The folio the eviction is refaulted into.
+ * @shadow: Shadow entry of the evicted folio.
+ *
+ * Like workingset_refault(), but for a folio the caller has already added
+ * to the LRU, which has to be activated by moving it, to the active list or
+ * to the youngest MGLRU generation, rather than by setting PG_active.
+ *
+ * Context: @folio must be locked and on the LRU: folio_activate() cannot
+ * move a folio still in a per-CPU LRU batch.
+ */
+void workingset_refault_lru_managed(struct folio *folio, void *shadow)
+{
+	__workingset_refault(folio, shadow, true);
 }
 
 /**
