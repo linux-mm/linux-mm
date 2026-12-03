@@ -1539,8 +1539,10 @@ void *xas_find_marked(struct xa_state *xas, unsigned long max, xa_mark_t mark)
 		entry = xa_entry(xas->xa, xas->xa_node, xas->xa_offset);
 		if (!entry && !(xa_track_free(xas->xa) && mark == XA_FREE_MARK))
 			continue;
-		if (xa_is_sibling(entry))
+		if (xa_is_sibling(entry)) {
+			advance = true;
 			continue;
+		}
 		if (!xa_is_node(entry))
 			return entry;
 		if (xas->xa_offset != get_offset(xas->xa_index, xas->xa_node))
