@@ -1426,6 +1426,8 @@ static int move_zeropage_pte(struct mm_struct *mm,
 
 	zero_pte = pte_mkspecial(pfn_pte(zero_pfn(dst_addr),
 					 dst_vma->vm_page_prot));
+	if (pgtable_supports_soft_dirty())
+		zero_pte = pte_mksoft_dirty(zero_pte);
 
 	/* Re-arm RWP on the moved PTE if dst_vma is RWP-registered. */
 	if (userfaultfd_rwp(dst_vma)) {
@@ -2220,6 +2222,9 @@ static void userfaultfd_clear_ptes(struct vm_area_struct *vma,
 
 	if (!userfaultfd_protected(vma))
 		return;
+
+	/* keep uffd operations under the per-VMA lock away from the walk */
+	vma_start_write(vma);
 
 	if (userfaultfd_wp(vma))
 		mm_cp_flags |= MM_CP_UFFD_WP_RESOLVE;
