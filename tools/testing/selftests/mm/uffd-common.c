@@ -359,6 +359,13 @@ int uffd_test_ctx_init(uffd_global_test_opts_t *gopts, uint64_t features, const 
 		goto err_unmap_src;
 	}
 
+	ret = uffd_test_ops->allocate_area(gopts, (void **) &gopts->area_dst, false);
+	if (ret) {
+		if (errmsg)
+			*errmsg = "memory allocation failed";
+		goto err_unmap_src;
+	}
+
 	if (uffd_test_case_ops && uffd_test_case_ops->post_alloc) {
 		ret = uffd_test_case_ops->post_alloc(gopts, errmsg);
 		if (ret)
