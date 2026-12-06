@@ -30,6 +30,7 @@
 #include <linux/overflow.h>
 #include <linux/perf_event.h>
 #include <linux/fs.h>
+#include <linux/nsexec.h>
 #include <net/flow.h>
 #include <net/sock.h>
 
@@ -1185,15 +1186,16 @@ EXPORT_SYMBOL(security_sb_clone_mnt_opts);
  * security_move_mount() - Check permissions for moving a mount
  * @from_path: source mount point
  * @to_path: destination mount point
+ * @flags: MOVE_MOUNT_* flags
  *
- * Check permission before a mount is moved.
+ * Check permission before a mount is moved or cloned.
  *
  * Return: Returns 0 if permission is granted.
  */
 int security_move_mount(const struct path *from_path,
-			const struct path *to_path)
+			const struct path *to_path, unsigned int flags)
 {
-	return call_int_hook(move_mount, from_path, to_path);
+	return call_int_hook(move_mount, from_path, to_path, flags);
 }
 
 /**
@@ -5795,3 +5797,74 @@ void security_initramfs_populated(void)
 {
 	call_void_hook(initramfs_populated);
 }
+
+#ifdef CONFIG_NSEXEC
+/**
+ * security_nsexec_alloc() - Allocate LSM blob and check nsexec creation
+ * @nsexec: the new nsexec
+ * @flags: creation flags passed to nsexec_open()
+ *
+ * Return: 0 on success, negative error code on failure.
+ */
+int security_nsexec_alloc(struct nsexec *nsexec, unsigned int flags)
+{
+	int rc;
+
+	rc = lsm_blob_alloc(&nsexec->security, blob_sizes.lbs_nsexec,
+			    GFP_KERNEL);
+	if (unlikely(rc))
+		return rc;
+
+	rc = call_int_hook(nsexec_alloc, nsexec, flags);
+	if (unlikely(rc))
+		security_nsexec_free(nsexec);
+
+	return rc;
+}
+
+/**
+ * security_nsexec_free() - Release LSM blob from @nsexec
+ * @nsexec: the nsexec being freed
+ */
+void security_nsexec_free(struct nsexec *nsexec)
+{
+	call_void_hook(nsexec_free, nsexec);
+	kfree(nsexec->security);
+	nsexec->security = NULL;
+}
+
+/**
+ * security_nsexec_share() - Check permission to share @ns into @nsexec
+ * @nsexec: the target nsexec
+ * @ns: the namespace being shared
+ *
+ * Return: 0 if permission is granted, negative error code on failure.
+ */
+int security_nsexec_share(struct nsexec *nsexec, struct ns_common *ns)
+{
+	return call_int_hook(nsexec_share, nsexec, ns);
+}
+
+/**
+ * security_nsexec_clone() - Check permission to spawn into @nsexec
+ * @nsexec: the target nsexec
+ *
+ * Return: 0 if permission is granted, negative error code on failure.
+ */
+int security_nsexec_clone(struct nsexec *nsexec)
+{
+	return call_int_hook(nsexec_clone, nsexec);
+}
+
+/**
+ * security_nsexec_kill() - Check permission to signal @nsexec
+ * @nsexec: the target nsexec
+ * @sig: signal number (or 0 for permission probe)
+ *
+ * Return: 0 if permission is granted, negative error code on failure.
+ */
+int security_nsexec_kill(struct nsexec *nsexec, int sig)
+{
+	return call_int_hook(nsexec_kill, nsexec, sig);
+}
+#endif /* CONFIG_NSEXEC */
