@@ -3197,6 +3197,26 @@ static bool load_too_imbalanced(long src_load, long dst_load,
  * into account that it might be best if task running on the dst_cpu should
  * be exchanged with the source task
  */
+/*
+ * Return true if @nid lies inside the lowest NUMA domain around @pref_nid, the
+ * one task_numa_migrate() balances in. It covers the nodes at the first remote
+ * distance of sched_domains_numa_distance[], which is the package when the
+ * SLIT puts the nodes of a package at that distance.
+ */
+static bool numa_node_nearby(int pref_nid, int nid)
+{
+	int cpu = cpumask_first(cpumask_of_node(pref_nid));
+	struct sched_domain *sd;
+
+	if (cpu >= nr_cpu_ids)
+		return true;
+
+	guard(rcu)();
+	sd = rcu_dereference_all(per_cpu(sd_numa, cpu));
+	return !sd || cpumask_intersects(sched_domain_span(sd),
+					 cpumask_of_node(nid));
+}
+
 static bool task_numa_compare(struct task_numa_env *env,
 			      long taskimp, long groupimp, bool maymove)
 {
@@ -3237,6 +3257,11 @@ static bool task_numa_compare(struct task_numa_env *env,
 
 	/* Skip this swap candidate if cannot move to the source cpu. */
 	if (!cpumask_test_cpu(env->src_cpu, cur->cpus_ptr))
+		goto unlock;
+
+	/* Nor if the swap would take it away from memory that cannot follow */
+	if (cur->numa_mem_stuck && cur->numa_preferred_nid != NUMA_NO_NODE &&
+	    !numa_node_nearby(cur->numa_preferred_nid, env->src_nid))
 		goto unlock;
 
 	/*
@@ -3514,6 +3539,11 @@ static int task_numa_migrate(struct task_struct *p)
 			if (nid == env.src_nid || nid == p->numa_preferred_nid)
 				continue;
 
+			/* Keep a task whose memory cannot move near that memory */
+			if (p->numa_mem_stuck &&
+			    !numa_node_nearby(p->numa_preferred_nid, nid))
+				continue;
+
 			dist = node_distance(env.src_nid, env.dst_nid);
 			if (sched_numa_topology_type == NUMA_BACKPLANE &&
 						dist != env.dist) {
@@ -3710,8 +3740,15 @@ static void update_task_scan_period(struct task_struct *p,
 			task_scan_min(p), task_scan_max(p));
 
 out:
+	/* Decay like numa_faults so that one quiet period cannot flip it */
+	p->numa_stuck_avg = p->numa_stuck_avg / 2 + p->numa_faults_stuck;
+	p->numa_total_avg = p->numa_total_avg / 2 +
+			    p->numa_faults_locality[0] +
+			    p->numa_faults_locality[1];
+	p->numa_mem_stuck = p->numa_stuck_avg * 2 > p->numa_total_avg;
 	memset(p->numa_faults_locality, 0,
 	       sizeof(p->numa_faults_locality));
+	p->numa_faults_stuck = 0;
 }
 
 /*
@@ -4111,6 +4148,10 @@ void task_numa_free(struct task_struct *p, bool final)
 	unsigned long flags;
 	int i;
 
+	/* Also on exec: the snapshot belongs to the old mm */
+	kfree(p->numa_sample_seen);
+	p->numa_sample_seen = NULL;
+
 	if (!numa_faults)
 		return;
 
@@ -4175,6 +4216,10 @@ void task_numa_fault(int last_cpupid, int mem_node, int pages, int flags)
 
 		p->total_numa_faults = 0;
 		memset(p->numa_faults_locality, 0, sizeof(p->numa_faults_locality));
+		p->numa_faults_stuck = 0;
+		p->numa_stuck_avg = 0;
+		p->numa_total_avg = 0;
+		p->numa_mem_stuck = false;
 	}
 
 	/*
@@ -4214,6 +4259,8 @@ void task_numa_fault(int last_cpupid, int mem_node, int pages, int flags)
 		p->numa_pages_migrated += pages;
 	if (flags & TNF_MIGRATE_FAIL)
 		p->numa_faults_locality[2] += pages;
+	if (flags & (TNF_MIGRATE_FAIL | TNF_UNMOVABLE))
+		p->numa_faults_stuck += pages;
 
 	p->numa_faults[task_faults_idx(NUMA_MEMBUF, mem_node, priv)] += pages;
 	p->numa_faults[task_faults_idx(NUMA_CPUBUF, cpu_node, priv)] += pages;
@@ -4273,6 +4320,81 @@ static bool vma_is_accessed(struct mm_struct *mm, struct vm_area_struct *vma)
 
 #define VMA_PID_RESET_PERIOD (4 * sysctl_numa_balancing_scan_delay)
 
+static atomic_long_t *mm_numa_sample_pages(struct mm_struct *mm)
+{
+	atomic_long_t *pages = READ_ONCE(mm->numa_sample_pages);
+
+	if (pages)
+		return pages;
+
+	pages = kcalloc(nr_node_ids, sizeof(*pages), GFP_KERNEL | __GFP_NOWARN);
+	if (!pages)
+		return NULL;
+
+	if (cmpxchg(&mm->numa_sample_pages, NULL, pages)) {
+		kfree(pages);
+		pages = READ_ONCE(mm->numa_sample_pages);
+	}
+
+	return pages;
+}
+
+/*
+ * Fold the accesses sampled in @mm since the last call into the statistics of
+ * @p, as faults on the node of the pages. Accessed bits do not tell which
+ * thread touched a page, so give every thread an equal share.
+ */
+static void task_numa_fold_samples(struct task_struct *p, struct mm_struct *mm)
+{
+	unsigned long scan = READ_ONCE(sysctl_numa_balancing_scan_size);
+	atomic_long_t *pages = READ_ONCE(mm->numa_sample_pages);
+	unsigned long *seen = p->numa_sample_seen;
+	int nr_threads = get_nr_threads(p);
+	unsigned long cur, delta, max;
+	int nid;
+
+	p->numa_sample_seq = READ_ONCE(mm->numa_sample_seq);
+	if (!pages)
+		return;
+
+	if (!seen) {
+		seen = kcalloc(nr_node_ids, sizeof(*seen),
+			       GFP_KERNEL | __GFP_NOWARN);
+		if (!seen)
+			return;
+
+		/* Start from now, do not claim what was sampled earlier. */
+		for (nid = 0; nid < nr_node_ids; nid++)
+			seen[nid] = atomic_long_read(&pages[nid]);
+		p->numa_sample_seen = seen;
+		return;
+	}
+
+	/*
+	 * One scan samples at most its virtual budget. A thread that has not
+	 * folded for longer gets no more than that and drops the rest, so a
+	 * long sleep cannot swamp its statistics or overflow task_numa_fault().
+	 */
+	max = min_t(unsigned long, INT_MAX, MB_TO_PAGES(scan) * 8);
+
+	for (nid = 0; nid < nr_node_ids; nid++) {
+		cur = atomic_long_read(&pages[nid]);
+		delta = (cur - seen[nid]) / nr_threads;
+		if (!delta)
+			continue;
+		if (delta > max) {
+			seen[nid] = cur;
+			delta = max;
+		} else {
+			/* Keep the remainder for the next fold */
+			seen[nid] += delta * nr_threads;
+		}
+
+		task_numa_fault(-1 & LAST_CPUPID_MASK, nid, delta, TNF_UNMOVABLE |
+				(nid == task_node(p) ? TNF_FAULT_LOCAL : 0));
+	}
+}
+
 /*
  * The expensive part of numa migration is done from task_work context.
  * Triggered from task_tick_numa().
@@ -4290,6 +4412,10 @@ static void task_numa_work(struct callback_head *work)
 	struct vma_iterator vmi;
 	bool vma_pids_skipped;
 	bool vma_pids_forced = false;
+	atomic_long_t *node_pages;
+	unsigned long nr_sampled;
+	bool sampled = false;
+	bool sample_only;
 
 	WARN_ON_ONCE(p != container_of(work, struct task_struct, numa_work));
 
@@ -4304,6 +4430,8 @@ static void task_numa_work(struct callback_head *work)
 	 */
 	if (p->flags & PF_EXITING)
 		return;
+
+	task_numa_fold_samples(p, mm);
 
 	/*
 	 * Memory is pinned to only one NUMA node via cpuset.mems, naturally
@@ -4347,6 +4475,7 @@ static void task_numa_work(struct callback_head *work)
 	if (!pages)
 		return;
 
+	node_pages = mm_numa_sample_pages(mm);
 
 	if (!mmap_read_trylock(mm))
 		return;
@@ -4370,8 +4499,15 @@ retry_pids:
 	}
 
 	for (; vma; vma = vma_next(&vmi)) {
-		if (!vma_migratable(vma) || !vma_policy_mof(vma) ||
-			vma_is_hugetlb(vma) || !vma_is_mm_managed(vma)) {
+		/*
+		 * Hugetlb and DAX pages are not migrated but their accesses are
+		 * sampled.
+		 */
+		sample_only = node_pages &&
+			      (vma_is_hugetlb(vma) || vma_is_dax(vma));
+		if (!sample_only &&
+		    (!vma_migratable(vma) || !vma_policy_mof(vma) ||
+		     vma_is_hugetlb(vma) || !vma_is_mm_managed(vma))) {
 			trace_sched_skip_vma_numa(mm, vma, NUMAB_SKIP_UNSUITABLE);
 			continue;
 		}
@@ -4467,7 +4603,19 @@ retry_pids:
 			start = max(start, vma->vm_start);
 			end = ALIGN(start + (pages << PAGE_SHIFT), HPAGE_SIZE);
 			end = min(end, vma->vm_end);
-			nr_pte_updates = change_prot_numa(vma, start, end);
+			nr_pte_updates = 0;
+			nr_sampled = 0;
+			if (!sample_only)
+				nr_pte_updates = change_prot_numa(vma, start, end);
+			if (sample_only || (node_pages &&
+					    mm_flags_test(MMF_HAS_PINNED, mm)))
+				nr_sampled = numa_sample_range(vma, start, end,
+							       node_pages,
+							       sample_only);
+			if (nr_sampled) {
+				vma_set_access_pid_bit(vma);
+				sampled = true;
+			}
 
 			/*
 			 * Try to scan sysctl_numa_balancing_size worth of
@@ -4522,6 +4670,12 @@ out:
 		reset_ptenuma_scan(p);
 	mmap_read_unlock(mm);
 
+	/* Have the other threads of the process fold the new samples in. */
+	if (sampled)
+		WRITE_ONCE(mm->numa_sample_seq,
+			   READ_ONCE(mm->numa_sample_seq) + 1);
+	task_numa_fold_samples(p, mm);
+
 	/*
 	 * Make sure tasks use at least 32x as much time to run other code
 	 * than they used here, to limit NUMA PTE scanning overhead to 3% max.
@@ -4553,6 +4707,8 @@ void init_numa_balancing(u64 clone_flags, struct task_struct *p)
 	/* Protect against double add, see task_tick_numa and task_numa_work */
 	p->numa_work.next		= &p->numa_work;
 	p->numa_faults			= NULL;
+	p->numa_sample_seen		= NULL;
+	p->numa_sample_seq		= mm ? mm->numa_sample_seq : 0;
 	p->numa_pages_migrated		= 0;
 	p->total_numa_faults		= 0;
 	RCU_INIT_POINTER(p->numa_group, NULL);
@@ -4609,7 +4765,8 @@ static void task_tick_numa(struct rq *rq, struct task_struct *curr)
 			curr->numa_scan_period = task_scan_start(curr);
 		curr->node_stamp += period;
 
-		if (!time_before(jiffies, curr->mm->numa_next_scan))
+		if (!time_before(jiffies, curr->mm->numa_next_scan) ||
+		    curr->numa_sample_seq != READ_ONCE(curr->mm->numa_sample_seq))
 			task_work_add(curr, work, TWA_RESUME);
 	}
 }
@@ -10743,7 +10900,53 @@ static long migrate_degrades_locality(struct task_struct *p, struct lb_env *env)
 	return src_weight - dst_weight;
 }
 
+/* Return true if @p could run on an idle CPU in the lowest NUMA domain of @cpu */
+static bool numa_nearby_cpu_idle(struct task_struct *p, int cpu)
+{
+	struct sched_domain *sd;
+	int i;
+
+	sd = rcu_dereference_all(per_cpu(sd_numa, cpu));
+	if (!sd)
+		return false;
+
+	for_each_cpu_and(i, sched_domain_span(sd), p->cpus_ptr) {
+		if (idle_cpu(i))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Pulling a task whose memory cannot follow it out of the NUMA neighbourhood of
+ * that memory puts every access on a remote link. Keep it there unless its CPU
+ * is contended and no CPU in the neighbourhood is idle to take it instead;
+ * moves within the neighbourhood are left to the usual rules.
+ */
+static bool migrate_strands_memory(struct task_struct *p, struct lb_env *env)
+{
+	int pref = p->numa_preferred_nid;
+
+	if (!static_branch_likely(&sched_numa_balancing) ||
+	    !(env->sd->flags & SD_NUMA) || !p->numa_mem_stuck ||
+	    pref == NUMA_NO_NODE)
+		return false;
+
+	if (!numa_node_nearby(pref, cpu_to_node(env->src_cpu)) ||
+	    numa_node_nearby(pref, cpu_to_node(env->dst_cpu)))
+		return false;
+
+	return env->src_rq->cfs.h_nr_runnable <= 1 ||
+	       numa_nearby_cpu_idle(p, env->src_cpu);
+}
+
 #else /* !CONFIG_NUMA_BALANCING: */
+static inline bool migrate_strands_memory(struct task_struct *p,
+					  struct lb_env *env)
+{
+	return false;
+}
+
 static inline long migrate_degrades_locality(struct task_struct *p,
 					     struct lb_env *env)
 {
@@ -11218,6 +11421,9 @@ int can_migrate_task(struct task_struct *p, struct lb_env *env)
 	 * 3) task is cache cold, or
 	 * 4) too many balance attempts have failed.
 	 */
+	if (migrate_strands_memory(p, env))
+		return 0;
+
 	if (env->flags & LBF_ACTIVE_LB)
 		return !migrate_llc_task_wrong_dst(p, env);
 
@@ -13951,6 +14157,10 @@ more_balance:
 		 * moved to this_cpu:
 		 */
 		if (!cpumask_test_cpu(this_cpu, busiest->curr->cpus_ptr))
+			goto out_one_pinned;
+
+		/* Nor if can_migrate_task() would refuse to strand its memory */
+		if (migrate_strands_memory(busiest->curr, &env))
 			goto out_one_pinned;
 
 		/* Record that we found at least one task that could run on this_cpu */
