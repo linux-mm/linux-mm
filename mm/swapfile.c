@@ -1024,13 +1024,20 @@ static bool __swap_cluster_alloc_entries(struct swap_info_struct *si,
 
 /*
  * Prefer a new cluster over a nonfull one if the device needs discard, to
- * spread out the writes, or if it is not synchronous, to keep the slots
- * of a swapout batch contiguous so that its writes can be merged.
+ * spread out the writes, or if swapout writes directly to an asynchronous
+ * backing device, to keep the slots of a swapout batch contiguous so that its
+ * writes can be merged.  When zswap is enabled, swapout stores pages in memory
+ * rather than submitting contiguous device writes, so reuse nonfull clusters
+ * first to avoid fragmenting swap tables and zswap XArray nodes across the
+ * entire swapfile.
  */
 static bool swap_prefer_free_cluster(struct swap_info_struct *si)
 {
-	return (si->flags & SWP_PAGE_DISCARD) ||
-	       !(si->flags & SWP_SYNCHRONOUS_IO);
+	if (si->flags & SWP_PAGE_DISCARD)
+		return true;
+	if ((si->flags & SWP_SYNCHRONOUS_IO) || zswap_is_enabled())
+		return false;
+	return true;
 }
 
 /* Try use a new cluster for current CPU and allocate from it. */
@@ -1174,6 +1181,7 @@ static unsigned long cluster_alloc_swap_entry(struct swap_info_struct *si,
 	struct swap_cluster_info *ci;
 	unsigned int order = likely(folio) ? folio_order(folio) : 0;
 	unsigned int offset = SWAP_ENTRY_INVALID, found = SWAP_ENTRY_INVALID;
+	bool prefer_free;
 
 	/*
 	 * Swapfile is not block device so unable
@@ -1203,7 +1211,8 @@ static unsigned long cluster_alloc_swap_entry(struct swap_info_struct *si,
 	}
 
 new_cluster:
-	if (swap_prefer_free_cluster(si)) {
+	prefer_free = swap_prefer_free_cluster(si);
+	if (prefer_free) {
 		found = alloc_swap_scan_list(si, &si->free_clusters, folio, false);
 		if (found)
 			goto done;
@@ -1215,7 +1224,7 @@ new_cluster:
 			goto done;
 	}
 
-	if (!swap_prefer_free_cluster(si)) {
+	if (!prefer_free) {
 		found = alloc_swap_scan_list(si, &si->free_clusters, folio, false);
 		if (found)
 			goto done;
