@@ -1062,6 +1062,122 @@ struct zswap_shrink_ctl {
 	bool *encountered_page_in_swapcache;
 };
 
+#define ZSWAP_WRITEBACK_NO_SHADOW xa_mk_value(0)
+
+/**
+ * zswap_is_writeback_folio - is @folio a zswap writeback buffer?
+ * @folio: the folio being examined (typically a swap cache folio under reclaim)
+ *
+ * A folio is a zswap writeback buffer when every one of its swap offsets holds
+ * a parked writeback shadow (a real shadow or the ZSWAP_WRITEBACK_NO_SHADOW
+ * sentinel) in the zswap tree rather than a live zswap entry.
+ *
+ * Context: @folio must be locked, which keeps the answer stable (see
+ * zswap_get_and_clear_writeback_shadow()).
+ *
+ * Return: true if @folio is a writeback buffer, in which case the reclaim path
+ * must not mint a fresh workingset shadow for it.
+ */
+bool zswap_is_writeback_folio(struct folio *folio)
+{
+	unsigned long nr_pages = folio_nr_pages(folio);
+	pgoff_t offset = swp_offset(folio->swap);
+	/*
+	 * A folio is naturally aligned in swap space and smaller than a zswap
+	 * tree, so all its offsets live in the same tree.
+	 */
+	XA_STATE(xas, swap_zswap_tree(folio->swap), offset);
+	unsigned long nr_parked = 0;
+	void *entry;
+
+	if (zswap_never_enabled())
+		return false;
+
+	rcu_read_lock();
+	xas_for_each(&xas, entry, offset + nr_pages - 1) {
+		if (xas_retry(&xas, entry))
+			continue;
+		if (!xa_is_value(entry))
+			break;
+		nr_parked++;
+	}
+	rcu_read_unlock();
+
+	return nr_parked == nr_pages;
+}
+
+/**
+ * zswap_get_and_clear_writeback_shadow - get and clear @folio's parked shadows
+ * @folio: the writeback buffer folio (or the swapin folio that consumed it)
+ *
+ * Remove any parked writeback shadows for @folio's swap offset(s) from the
+ * zswap tree.
+ *
+ * Context: @folio must be locked. Shadows are only parked and cleared under
+ * the lock of the swap cache folio occupying their slots, which is what makes
+ * the lockless lookup and the separate erase safe.
+ *
+ * Return: the preserved workingset shadow, or NULL if the slot(s) had no shadow
+ * (sentinel only) or nothing parked. The caller either restores the returned
+ * shadow into the swap slot (buffer dropped) or feeds it to the refault code
+ * (buffer consumed by a swapin); clearing here ensures the two paths never
+ * double-count.
+ */
+void *zswap_get_and_clear_writeback_shadow(struct folio *folio)
+{
+	swp_entry_t swp = folio->swap;
+	unsigned long nr_pages = folio_nr_pages(folio);
+	pgoff_t offset = swp_offset(swp);
+	void *shadow = NULL;
+	unsigned long i;
+
+	if (zswap_never_enabled())
+		return NULL;
+
+	for (i = 0; i < nr_pages; i++) {
+		swp_entry_t e = swp_entry(swp_type(swp), offset + i);
+		struct xarray *tree = swap_zswap_tree(e);
+		void *parked = xa_load(tree, offset + i);
+
+		if (!xa_is_value(parked))
+			continue;
+		xa_erase(tree, offset + i);
+		if (parked != ZSWAP_WRITEBACK_NO_SHADOW)
+			shadow = parked;
+	}
+
+	return shadow;
+}
+
+/**
+ * zswap_swapin_writeback_folio - handle a zswap writeback buffer found
+ * by a swap-in
+ * @folio: the swap cache folio the swap-in found
+ *
+ * zswap writeback keeps its buffer off the LRU and marked dropbehind, so that
+ * its writeback completion can free it, and parks the slot's workingset
+ * shadow. A swap-in that finds the buffer still marked takes it over instead:
+ * it evaluates the refault as for a new folio and adds the folio to the LRU
+ * itself, in the fault, as any other swap-in does; the completion then leaves
+ * it alone. A buffer the completion already put back on the LRU, outside the
+ * fault, goes through workingset_refault_lru_managed() instead. Nothing is
+ * done for any other folio.
+ *
+ * Context: @folio must be locked.
+ */
+void zswap_swapin_writeback_folio(struct folio *folio)
+{
+	void *shadow = zswap_get_and_clear_writeback_shadow(folio);
+
+	if (folio_test_clear_dropbehind(folio)) {
+		if (shadow)
+			workingset_refault(folio, shadow);
+		folio_add_lru(folio);
+	} else if (shadow) {
+		workingset_refault_lru_managed(folio, shadow);
+	}
+}
+
 /*
  * Attempts to free an entry by adding a folio to the swap cache,
  * decompressing the entry data into the folio, and issuing a
@@ -1081,11 +1197,13 @@ static int zswap_writeback_entry(struct swap_io_ctx *ctx,
 				 struct zswap_entry *entry,
 				 swp_entry_t swpentry)
 {
+	struct swap_cluster_info *ci;
 	struct xarray *tree;
 	pgoff_t offset = swp_offset(swpentry);
 	struct folio *folio;
 	struct mempolicy *mpol;
 	struct swap_info_struct *si;
+	void *shadow;
 	int ret = 0;
 
 	/* try to allocate swap cache folio */
@@ -1095,7 +1213,7 @@ static int zswap_writeback_entry(struct swap_io_ctx *ctx,
 
 	mpol = get_task_policy(current);
 	folio = __swap_cache_alloc_folio(swpentry, GFP_KERNEL, BIT(0), NULL, mpol,
-					 NO_INTERLEAVE_INDEX);
+					 NO_INTERLEAVE_INDEX, &shadow);
 	put_swap_device(si);
 
 	/*
@@ -1130,7 +1248,12 @@ static int zswap_writeback_entry(struct swap_io_ctx *ctx,
 		goto err;
 	}
 
-	xa_erase(tree, offset);
+	/*
+	 * A slot with no shadow already reads back as ZSWAP_WRITEBACK_NO_SHADOW:
+	 * the swap table marks a swapped out slot with xa_mk_value(0) and holds
+	 * the shadow, when there is one, in that same value.
+	 */
+	xa_store(tree, offset, shadow, GFP_KERNEL);
 
 	count_vm_event(ZSWPWB);
 	if (entry->objcg)
@@ -1162,7 +1285,15 @@ static int zswap_writeback_entry(struct swap_io_ctx *ctx,
 	return 0;
 
 err:
-	swap_cache_del_folio(folio);
+	/*
+	 * The allocation above overwrote the slot's shadow and nothing has
+	 * been parked for it yet, so restore it as the folio leaves the swap
+	 * cache, or the eviction it records is lost.
+	 */
+	ci = swap_cluster_lock(__swap_entry_to_info(swpentry), offset);
+	__swap_cache_del_folio(ci, folio, swpentry, shadow, false);
+	swap_cluster_unlock(ci);
+	folio_ref_sub(folio, folio_nr_pages(folio));
 	folio_unlock(folio);
 	folio_put(folio);
 	return ret;
@@ -1622,6 +1753,17 @@ bool zswap_store(struct folio *folio)
 	VM_WARN_ON_ONCE(!folio_test_locked(folio));
 	VM_WARN_ON_ONCE(!folio_test_swapcache(folio));
 
+	/*
+	 * A writeback buffer whose IO failed is redirtied and left in the
+	 * swap cache, so reclaim writes it out again. Writeback already
+	 * decided this data belongs on disk, so send it there instead of
+	 * compressing it back into zswap. This also leaves the shadow
+	 * parked for the buffer in place, so it is still restored into
+	 * the slot once the folio leaves the swap cache.
+	 */
+	if (zswap_is_writeback_folio(folio))
+		return false;
+
 	if (!zswap_enabled)
 		goto check_old;
 
@@ -1789,19 +1931,31 @@ int zswap_load(struct folio *folio)
 void zswap_invalidate(int type, pgoff_t offset, unsigned long nr_entries)
 {
 	struct zswap_entry *entry;
-	struct xarray *tree;
 	unsigned long i;
 
 	if (zswap_never_enabled())
 		return;
 
 	for (i = 0; i < nr_entries; i++) {
-		tree = zswap_tree(type, offset + i);
+		XA_STATE(xas, zswap_tree(type, offset + i), offset + i);
 
-		if (xa_empty(tree))
+		if (xa_empty(xas.xa))
 			continue;
 
-		entry = xa_erase(tree, offset + i);
+		/*
+		 * A parked writeback shadow is not an entry: it belongs to the
+		 * buffer still in the swap cache, which restores it when it
+		 * leaves (see __swap_cache_do_del_folio()). This happens when a
+		 * redirtied zero-filled buffer is written out again.
+		 */
+		xas_lock(&xas);
+		entry = xas_load(&xas);
+		if (xa_is_value(entry))
+			entry = NULL;
+		else if (entry)
+			xas_store(&xas, NULL);
+		xas_unlock(&xas);
+
 		if (entry)
 			zswap_entry_free(entry);
 	}
