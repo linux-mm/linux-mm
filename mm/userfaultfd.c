@@ -4120,8 +4120,15 @@ static int userfaultfd_copy(struct userfaultfd_ctx *ctx,
 	} else {
 		return -ESRCH;
 	}
-	if (unlikely(put_user(ret, &user_uffdio_copy->copy)))
+	if (unlikely(put_user(ret, &user_uffdio_copy->copy))) {
+		if (ret > 0 &&
+		    !(uffdio_copy.mode & UFFDIO_COPY_MODE_DONTWAKE)) {
+			range.start = uffdio_copy.dst;
+			range.len = ret;
+			wake_userfault(ctx, &range);
+		}
 		return -EFAULT;
+	}
 	if (ret < 0)
 		goto out;
 	VM_WARN_ON_ONCE(!ret);
