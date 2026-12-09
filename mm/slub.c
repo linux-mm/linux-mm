@@ -4857,6 +4857,8 @@ __pcs_replace_empty_main(struct kmem_cache *s, struct slub_percpu_sheaves *pcs,
 	 * Dropping __GFP_NOFAIL isn't enough to get there: without
 	 * __GFP_NORETRY, the page allocator keeps retrying small allocations.
 	 */
+	if (gfp & __GFP_NOFAIL)
+		gfp |= __GFP_NORETRY;
 	gfp &= ~__GFP_NOFAIL;
 	gfp |= __GFP_NOMEMALLOC | __GFP_NOWARN | __GFP_NORETRY;
 
