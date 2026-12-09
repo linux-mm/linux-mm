@@ -1185,15 +1185,16 @@ EXPORT_SYMBOL(security_sb_clone_mnt_opts);
  * security_move_mount() - Check permissions for moving a mount
  * @from_path: source mount point
  * @to_path: destination mount point
+ * @flags: MOVE_MOUNT_* flags
  *
- * Check permission before a mount is moved.
+ * Check permission before a mount is moved or cloned.
  *
  * Return: Returns 0 if permission is granted.
  */
 int security_move_mount(const struct path *from_path,
-			const struct path *to_path)
+			const struct path *to_path, unsigned int flags)
 {
-	return call_int_hook(move_mount, from_path, to_path);
+	return call_int_hook(move_mount, from_path, to_path, flags);
 }
 
 /**
@@ -3421,13 +3422,23 @@ int security_namespace_init(struct ns_common *ns)
  */
 void security_namespace_free(struct ns_common *ns)
 {
-	if (!ns->ns_security)
-		return;
-
 	call_void_hook(namespace_free, ns);
-
 	kfree(ns->ns_security);
 	ns->ns_security = NULL;
+}
+
+/**
+ * security_namespace_use() - Check permission to use an existing namespace
+ * @ns: the namespace being used
+ *
+ * Check permission before allowing an existing namespace to be used, such as
+ * by installing it via setns(2).
+ *
+ * Return: Returns 0 if permission is granted, otherwise < 0 error code.
+ */
+int security_namespace_use(struct ns_common *ns)
+{
+	return call_int_hook(namespace_use, ns);
 }
 
 /**
@@ -3442,6 +3453,12 @@ void security_namespace_free(struct ns_common *ns)
  */
 int security_namespace_install(const struct nsset *nsset, struct ns_common *ns)
 {
+	int ret;
+
+	ret = security_namespace_use(ns);
+	if (ret)
+		return ret;
+
 	return call_int_hook(namespace_install, nsset, ns);
 }
 
@@ -5803,3 +5820,46 @@ void security_initramfs_populated(void)
 {
 	call_void_hook(initramfs_populated);
 }
+
+#ifdef CONFIG_RUNFD
+/**
+ * security_runfd_alloc() - Check permission to create a run
+ * @run: the new run
+ * @flags: creation flags passed to runfd()
+ *
+ * Check permission before a new run is created via runfd(2).
+ *
+ * Return: Returns 0 if permission is granted, otherwise < 0 error code.
+ */
+int security_runfd_alloc(struct run *run, unsigned int flags)
+{
+	return call_int_hook(runfd_alloc, run, flags);
+}
+
+/**
+ * security_runfd_free() - Discard security state for a run
+ * @run: the run being freed
+ *
+ * Also called if a runfd_alloc hook rejects the run, to release state
+ * that an earlier hook may have allocated.
+ */
+void security_runfd_free(struct run *run)
+{
+	call_void_hook(runfd_free, run);
+}
+
+/**
+ * security_runfd_clone() - Check permission to spawn into a run
+ * @run: the target run
+ *
+ * Check permission before a new process is spawned into @run via clone3(2).
+ * Other operations on the run's namespaces are governed by namespace policy,
+ * independently of this hook.
+ *
+ * Return: Returns 0 if permission is granted, otherwise < 0 error code.
+ */
+int security_runfd_clone(struct run *run)
+{
+	return call_int_hook(runfd_clone, run);
+}
+#endif /* CONFIG_RUNFD */

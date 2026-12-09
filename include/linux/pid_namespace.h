@@ -15,6 +15,7 @@
 #define MAX_PID_NS_LEVEL 32
 
 struct fs_pin;
+struct run;
 
 #if defined(CONFIG_SYSCTL) && defined(CONFIG_MEMFD_CREATE)
 /* modes for vm.memfd_noexec sysctl */
@@ -45,6 +46,9 @@ struct pid_namespace {
 	struct user_namespace *user_ns;
 	struct ucounts *ucounts;
 	int reboot;	/* group exit code if this pidns was rebooted */
+#ifdef CONFIG_RUNFD
+	struct run *run;
+#endif
 	struct ns_common ns;
 	struct work_struct	work;
 } __randomize_layout;
@@ -52,6 +56,16 @@ struct pid_namespace {
 extern struct pid_namespace init_pid_ns;
 
 #define PIDNS_ADDING (1U << 31)
+
+/* Check that @ns and all of its ancestors still accept new tasks. */
+static inline bool pidns_is_adding(const struct pid_namespace *ns)
+{
+	for (; ns; ns = ns->parent) {
+		if (!(READ_ONCE(ns->pid_allocated) & PIDNS_ADDING))
+			return false;
+	}
+	return true;
+}
 
 #ifdef CONFIG_PID_NS
 static inline struct pid_namespace *to_pid_ns(struct ns_common *ns)
