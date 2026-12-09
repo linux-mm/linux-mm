@@ -4889,7 +4889,7 @@ static inline unsigned long thp_swap_suitable_orders(pgoff_t swp_offset,
 		order = next_order(&orders, order);
 	}
 
-	return orders;
+	return (orders & SWAPFILE_CLUSTER_ORDERS_MASK);
 }
 
 static unsigned long thp_swapin_suitable_orders(struct swap_info_struct *si,
