@@ -1769,6 +1769,8 @@ static inline int shrinker_id(struct shrinker *shrinker)
 bool mem_cgroup_kmem_disabled(void);
 int __memcg_kmem_charge_page(struct page *page, gfp_t gfp, int order);
 void __memcg_kmem_uncharge_page(struct page *page, int order);
+unsigned int __memcg_kmem_charge_bulk(struct page **pages,
+				      unsigned int nr_pages, gfp_t gfp);
 
 /*
  * The returned objcg pointer is safe to use without additional
@@ -1880,6 +1882,13 @@ static inline int __memcg_kmem_charge_page(struct page *page, gfp_t gfp,
 
 static inline void __memcg_kmem_uncharge_page(struct page *page, int order)
 {
+}
+
+static inline unsigned int __memcg_kmem_charge_bulk(struct page **pages,
+						    unsigned int nr_pages,
+						    gfp_t gfp)
+{
+	return nr_pages;
 }
 
 static inline struct obj_cgroup *get_obj_cgroup_from_folio(const struct folio *folio)
