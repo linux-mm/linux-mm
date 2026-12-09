@@ -1182,6 +1182,7 @@ retry:
 		struct folio *folio;
 		enum folio_references references = FOLIOREF_RECLAIM;
 		bool dirty, writeback;
+		bool new_swap = false;
 		unsigned int nr_pages;
 
 		cond_resched();
@@ -1382,6 +1383,28 @@ retry:
 				    split_folio_to_list(folio, folio_list))
 					goto activate_locked;
 			}
+			/*
+			 * If nothing maps the folio, its last mapping went
+			 * away, usually because its process exited, and no page
+			 * table or shmem entry refers to it, so it needs no
+			 * swap. If reclaim holds the last reference, free it
+			 * now, like a lazyfree folio. Otherwise keep it: it is
+			 * freed when the other reference goes away, or KSM maps
+			 * it again and a later pass swaps it out. This runs
+			 * after the split above, so it also catches an unmapped
+			 * first page of a partially mapped folio; its tail
+			 * pages are counted when they come around.
+			 */
+			if (!folio_mapped(folio)) {
+				if (nr_pages > 1 && !folio_test_large(folio)) {
+					sc->nr_scanned -= (nr_pages - 1);
+					nr_pages = 1;
+				}
+				if (!folio_ref_freeze(folio, 1))
+					goto keep_locked;
+				folio_unlock(folio);
+				goto free_it;
+			}
 			ret = folio_alloc_swap(folio);
 			if (ret) {
 				int __maybe_unused order = folio_order(folio);
@@ -1417,6 +1440,7 @@ retry:
 			 * flag for the folio solves the problem.
 			 */
 			folio_mark_dirty(folio);
+			new_swap = true;
 		}
 
 		/*
@@ -1463,6 +1487,17 @@ retry:
 				goto activate_locked;
 			}
 		}
+
+		/*
+		 * If the folio got swap above but is an orphan now, its last
+		 * mapping went away in the meantime, before try_to_unmap() or
+		 * while it ran. No swap count will drop for it, and the
+		 * unmapping task's free_swap_cache() found it either not yet
+		 * in the swap cache or locked by us; it may have queued it.
+		 * Free the slots and keep the folio, as above.
+		 */
+		if (new_swap && folio_free_orphan_swap(folio))
+			goto keep_locked;
 
 		/*
 		 * Folio is unmapped now so it cannot be newly pinned anymore.
