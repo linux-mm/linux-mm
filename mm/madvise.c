@@ -692,12 +692,54 @@ static long madvise_pageout(struct madvise_behavior *madv_behavior)
 	return 0;
 }
 
+/*
+ * madvise_free_clear_dirty_nolock() - Clear the dirty flag of an exclusive
+ * anonymous folio without the folio lock.
+ * @folio: The folio
+ * @nr_mappings: The number of mappings of the folio under the page table lock
+ *
+ * The page table lock covering every mapping of the folio must be held.
+ * Reclaim may add the folio to the swap cache and then mark it dirty, so check
+ * the swap cache again after clearing the flag.
+ *
+ * Return: true if the flag was cleared, false if the folio lock is needed.
+ */
+static bool madvise_free_clear_dirty_nolock(struct folio *folio,
+		int nr_mappings)
+{
+	struct page *page = folio_page(folio, 0);
+	int i;
+
+	if (!folio_test_anon(folio) || folio_test_swapcache(folio))
+		return false;
+
+	/* KSM and forked folios are never exclusive */
+	for (i = 0; i < nr_mappings; i++) {
+		if (!PageAnonExclusive(page + i))
+			return false;
+	}
+
+	folio_clear_dirty(folio);
+	if (unlikely(folio_test_swapcache(folio))) {
+		folio_set_dirty(folio);
+		return false;
+	}
+
+	return true;
+}
+
 bool madvise_free_try_prepare_folio(struct folio *folio, int nr_mappings)
 {
 	if (!folio_test_swapcache(folio) && !folio_test_dirty(folio))
 		return true;
 
-	if (folio_mapcount(folio) != nr_mappings || !folio_trylock(folio))
+	if (folio_mapcount(folio) != nr_mappings)
+		return false;
+
+	if (madvise_free_clear_dirty_nolock(folio, nr_mappings))
+		return true;
+
+	if (!folio_trylock(folio))
 		return false;
 
 	/*
@@ -1014,6 +1056,105 @@ static long madvise_dontneed_free(struct madvise_behavior *madv_behavior)
 		return madvise_free_single_vma(madv_behavior);
 	else
 		return -EINVAL;
+}
+
+/*
+ * madvise_unfree_folio() - Mark an anonymous folio dirty so reclaim keeps it.
+ * @folio: The folio
+ *
+ * Note: MADV_FREE may still have the folio in a per-CPU batch, so it is
+ * marked even if it is not lazyfree yet.
+ */
+static void madvise_unfree_folio(struct folio *folio)
+{
+	if (!folio_test_anon(folio))
+		return;
+
+	if (!folio_test_dirty(folio))
+		folio_mark_dirty(folio);
+}
+
+/*
+ * madvise_unfree_pmd_entry() - Mark the folios mapped by a pmd dirty.
+ * @pmd: The pmd
+ * @addr: The start address
+ * @end: The end address
+ * @walk: The page walk state
+ *
+ * Return: 0
+ */
+static int madvise_unfree_pmd_entry(pmd_t *pmd, unsigned long addr,
+		unsigned long end, struct mm_walk *walk)
+{
+	struct vm_area_struct *vma = walk->vma;
+	pte_t *start_pte, *pte;
+	struct folio *folio;
+	spinlock_t *ptl;
+
+	ptl = pmd_trans_huge_lock(pmd, vma);
+	if (ptl) {
+		pmd_t pmdval = pmdp_get(pmd);
+
+		/* A huge page is kept or freed as a whole */
+		if (pmd_present(pmdval)) {
+			folio = vm_normal_folio_pmd(vma, addr, pmdval);
+			if (folio)
+				madvise_unfree_folio(folio);
+		}
+		spin_unlock(ptl);
+		return 0;
+	}
+
+	start_pte = pte = pte_offset_map_lock(walk->mm, pmd, addr, &ptl);
+	if (!start_pte) {
+		/* Raced with a collapse or zap, retry */
+		walk->action = ACTION_AGAIN;
+		return 0;
+	}
+
+	for (; addr != end; pte++, addr += PAGE_SIZE) {
+		pte_t ptent = ptep_get(pte);
+
+		/* Nothing to keep */
+		if (!pte_present(ptent))
+			continue;
+
+		folio = vm_normal_folio(vma, addr, ptent);
+		if (folio)
+			madvise_unfree_folio(folio);
+	}
+
+	pte_unmap_unlock(start_pte, ptl);
+	cond_resched();
+
+	return 0;
+}
+
+/*
+ * madvise_unfree() - Keep what is left of a range after MADV_FREE.
+ * @madv_behavior: The madvise state
+ *
+ * Return: 0 on success, -EINVAL if the vma is not anonymous or is droppable.
+ */
+static long madvise_unfree(struct madvise_behavior *madv_behavior)
+{
+	struct vm_area_struct *vma = madv_behavior->vma;
+	struct madvise_behavior_range *range = &madv_behavior->range;
+	const struct mm_walk_ops walk_ops = {
+		.pmd_entry = madvise_unfree_pmd_entry,
+		.walk_lock = get_walk_lock(madv_behavior->lock_mode),
+	};
+
+	/* Anonymous memory only, the same as MADV_FREE */
+	if (!vma_is_anonymous(vma))
+		return -EINVAL;
+
+	/* Droppable folios are freed even when dirty */
+	if (vma_test_single_mask(vma, VMA_DROPPABLE))
+		return -EINVAL;
+
+	return walk_page_range_vma(vma, range->start, range->end, &walk_ops,
+				   NULL);
 }
 
 static long madvise_populate(struct madvise_behavior *madv_behavior)
@@ -1429,6 +1570,8 @@ static int madvise_vma_behavior(struct madvise_behavior *madv_behavior)
 	case MADV_DONTNEED:
 	case MADV_DONTNEED_LOCKED:
 		return madvise_dontneed_free(madv_behavior);
+	case MADV_UNFREE:
+		return madvise_unfree(madv_behavior);
 	case MADV_COLLAPSE:
 		return madvise_collapse(vma, range->start, range->end,
 			&madv_behavior->lock_dropped);
@@ -1604,6 +1747,7 @@ madvise_behavior_valid(int behavior)
 	case MADV_DONTNEED:
 	case MADV_DONTNEED_LOCKED:
 	case MADV_FREE:
+	case MADV_UNFREE:
 	case MADV_COLD:
 	case MADV_PAGEOUT:
 	case MADV_POPULATE_READ:
@@ -1660,6 +1804,29 @@ static bool prepares_anon_vma(int behavior)
 }
 
 /*
+ * uffd_needs_mmap_lock() - Check if a userfaultfd vma needs the mmap lock.
+ * @vma: The vma
+ * @behavior: The madvise behaviour
+ *
+ * Return: true if the vma lock is not sufficient for @behavior.
+ */
+static bool uffd_needs_mmap_lock(struct vm_area_struct *vma, int behavior)
+{
+	if (!userfaultfd_armed(vma))
+		return false;
+
+	switch (behavior) {
+	case MADV_UNFREE:
+		/* Nothing is removed */
+		return false;
+	case MADV_FREE:
+		return vma_has_uffd_event_remove(vma);
+	default:
+		return true;
+	}
+}
+
+/*
  * We have acquired a VMA read lock, is the VMA valid to be madvise'd under VMA
  * read lock only now we have a VMA to examine?
  */
@@ -1672,8 +1839,7 @@ static bool is_vma_lock_sufficient(struct vm_area_struct *vma,
 	/* Remote processes unsupported. */
 	if (current->mm != vma->vm_mm)
 		return false;
-	/* Userfaultfd unsupported. */
-	if (userfaultfd_armed(vma))
+	if (uffd_needs_mmap_lock(vma, madv_behavior->behavior))
 		return false;
 	/*
 	 * anon_vma_prepare() explicitly requires an mmap lock for
@@ -1834,6 +2000,7 @@ static enum madvise_lock_mode get_lock_mode(struct madvise_behavior *madv_behavi
 	case MADV_DONTNEED:
 	case MADV_DONTNEED_LOCKED:
 	case MADV_FREE:
+	case MADV_UNFREE:
 		return MADVISE_VMA_READ_LOCK;
 	default:
 		return MADVISE_MMAP_WRITE_LOCK;
@@ -2010,6 +2177,8 @@ static int madvise_do_behavior(unsigned long start, size_t len_in,
  *		so the kernel can free resources associated with it.
  *  MADV_FREE - the application marks pages in the given range as lazy free,
  *		where actual purges are postponed until memory pressure happens.
+ *  MADV_UNFREE - undo MADV_FREE for the pages in the given range that have
+ *		not been purged yet. Purged pages are not restored.
  *  MADV_REMOVE - the application wants to free up the given range of
  *		pages and associated backing store.
  *  MADV_DONTFORK - omit this area from child's address space when forking:
