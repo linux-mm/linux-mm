@@ -2810,7 +2810,7 @@ static inline void calculate_pressure_balance(struct scan_control *sc,
 static unsigned long apply_proportional_protection(struct mem_cgroup *memcg,
 		struct scan_control *sc, unsigned long scan)
 {
-	unsigned long min, low, usage;
+	unsigned long min, low, usage, orig_scan = scan;
 
 	mem_cgroup_protection(sc->target_mem_cgroup, memcg, &min, &low, &usage);
 
@@ -2864,7 +2864,7 @@ static unsigned long apply_proportional_protection(struct mem_cgroup *memcg,
 		 * reclaim moving forwards, avoiding decrementing
 		 * sc->priority further than desirable.
 		 */
-		scan = max(scan, SWAP_CLUSTER_MAX);
+		scan = max(scan, min(orig_scan, SWAP_CLUSTER_MAX));
 	}
 	return scan;
 }
@@ -4517,13 +4517,17 @@ static void lruvec_evictable_size(struct lruvec *lruvec, struct scan_control *sc
 }
 
 static bool lruvec_is_sizable(struct lruvec *lruvec, struct scan_control *sc,
-		int max_zone)
+		int max_zone, bool apply_protection)
 {
 	unsigned long total, sizes[ANON_AND_FILE];
 	int swappiness = get_swappiness(lruvec, sc);
+	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 
 	lruvec_evictable_size(lruvec, sc, swappiness, sizes, max_zone);
 	total = sizes[LRU_GEN_ANON] + sizes[LRU_GEN_FILE];
+
+	if (apply_protection)
+		total = apply_proportional_protection(memcg, sc, total);
 
 	/* whether the size is big enough to be helpful */
 	return total >> sc->priority;
@@ -4542,7 +4546,7 @@ static bool lruvec_is_reclaimable(struct lruvec *lruvec, struct scan_control *sc
 		return false;
 
 	/* counting all zones to avoid premature OOM */
-	if (!lruvec_is_sizable(lruvec, sc, MAX_NR_ZONES))
+	if (!lruvec_is_sizable(lruvec, sc, MAX_NR_ZONES, false))
 		return false;
 
 	gen = lru_gen_from_seq(evictable_min_seq(min_seq, swappiness));
@@ -4762,7 +4766,7 @@ static void lru_gen_del_memcg(struct lru_gen_memcg *memcg_lru,
 	hlist_nulls_del_init_rcu(&lrugen->list);
 }
 
-static void lru_gen_rotate_memcg(struct lruvec *lruvec, int op)
+static void lru_gen_rotate_memcg(struct lruvec *lruvec, int op, unsigned long src_seq)
 {
 	int seg;
 	int old, new;
@@ -4771,6 +4775,9 @@ static void lru_gen_rotate_memcg(struct lruvec *lruvec, int op)
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
 
 	spin_lock_irqsave(&pgdat->memcg_lru.lock, flags);
+
+	if (src_seq != pgdat->memcg_lru.seq)
+		goto unlock;
 
 	VM_WARN_ON_ONCE(hlist_nulls_unhashed(&lruvec->lrugen.list));
 
@@ -5565,7 +5572,7 @@ static long evict_folio_lists(unsigned long nr_to_scan[], struct lruvec *lruvec,
 static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 {
 	unsigned long nr[ANON_AND_FILE];
-	bool need_rotate = false, should_age = false, retried = false;
+	bool should_age = false, retried = false;
 	int swappiness = get_swappiness(lruvec, sc);
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 	/*
@@ -5596,10 +5603,8 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 		unsigned long new_seq;
 		long scanned;
 
-		if (mem_cgroup_below_min(sc->target_mem_cgroup, memcg)) {
-			need_rotate = true;
-			break;
-		}
+		if (mem_cgroup_below_min(sc->target_mem_cgroup, memcg))
+			return true;
 
 		scanned = evict_folio_lists(nr, lruvec, sc, swappiness, MIN_LRU_BATCH, &drained);
 
@@ -5622,8 +5627,7 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 		allow_drained_age &= !do_drained_age;
 		if (do_drained_age || should_run_aging(lruvec, new_seq, sc, swappiness)) {
 			trace_mm_mglru_aging(lruvec, sc, swappiness);
-			if (try_to_inc_max_seq(lruvec, new_seq, swappiness, false))
-				need_rotate = true;
+			try_to_inc_max_seq(lruvec, new_seq, swappiness, false);
 			should_age = true;
 		}
 
@@ -5637,7 +5641,7 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 		cond_resched();
 	}
 
-	return need_rotate;
+	return should_age;
 }
 
 static int shrink_one(struct lruvec *lruvec, struct scan_control *sc)
@@ -5679,7 +5683,7 @@ static int shrink_one(struct lruvec *lruvec, struct scan_control *sc)
 	if (need_rotate)
 		return MEMCG_LRU_YOUNG;
 
-	if (lruvec_is_sizable(lruvec, sc, sc->reclaim_idx + 1))
+	if (lruvec_is_sizable(lruvec, sc, sc->reclaim_idx + 1, true))
 		return 0;
 
 	/* one retry if too small */
@@ -5697,8 +5701,9 @@ static void shrink_many(struct pglist_data *pgdat, struct scan_control *sc)
 	struct lru_gen_folio *lrugen;
 	struct mem_cgroup *memcg;
 	struct hlist_nulls_node *pos;
+	unsigned long memcg_lru_seq = READ_ONCE(pgdat->memcg_lru.seq);
 
-	gen = get_memcg_gen(READ_ONCE(pgdat->memcg_lru.seq));
+	gen = get_memcg_gen(memcg_lru_seq);
 	bin = first_bin = get_random_u32_below(MEMCG_NR_BINS);
 restart:
 	/* Yield between bins/retries that contain only skipped entries. */
@@ -5711,7 +5716,7 @@ restart:
 
 	hlist_nulls_for_each_entry_rcu(lrugen, pos, &pgdat->memcg_lru.fifo[gen][bin], list) {
 		if (op) {
-			lru_gen_rotate_memcg(lruvec, op);
+			lru_gen_rotate_memcg(lruvec, op, memcg_lru_seq);
 			op = 0;
 		}
 
@@ -5751,7 +5756,7 @@ restart:
 	rcu_read_unlock();
 
 	if (op)
-		lru_gen_rotate_memcg(lruvec, op);
+		lru_gen_rotate_memcg(lruvec, op, memcg_lru_seq);
 
 	mem_cgroup_put(memcg);
 
@@ -5770,6 +5775,8 @@ restart:
 
 static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 {
+	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
+	unsigned long memcg_lru_seq = READ_ONCE(pgdat->memcg_lru.seq);
 	struct blk_plug plug;
 
 	VM_WARN_ON_ONCE(root_reclaim(sc));
@@ -5782,7 +5789,7 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 	set_mm_walk(NULL, sc->proactive);
 
 	if (try_to_shrink_lruvec(lruvec, sc))
-		lru_gen_rotate_memcg(lruvec, MEMCG_LRU_YOUNG);
+		lru_gen_rotate_memcg(lruvec, MEMCG_LRU_YOUNG, memcg_lru_seq);
 
 	clear_mm_walk();
 
