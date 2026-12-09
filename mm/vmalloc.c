@@ -1100,10 +1100,7 @@ decode_vn_id(unsigned int val)
 static bool
 is_vn_id_valid(unsigned int node_id)
 {
-	if (node_id < nr_vmap_nodes)
-		return true;
-
-	return false;
+	return node_id < nr_vmap_nodes;
 }
 
 static __always_inline unsigned long
@@ -2211,8 +2208,8 @@ overflow:
 	}
 
 	if (!(gfp_mask & __GFP_NOWARN) && printk_ratelimit())
-		pr_warn("vmalloc_node_range for size %lu failed: Address range restricted to %#lx - %#lx\n",
-				size, vstart, vend);
+		pr_warn("%s: size %lu failed, range: [%#lx, %#lx)\n",
+				__func__, size, vstart, vend);
 
 out_free_va:
 	kmem_cache_free(vmap_area_cachep, va);
@@ -2299,10 +2296,9 @@ decay_va_pool_node(struct vmap_node *vn, bool full_decay)
 		/* Detach the pool, so no-one can access it. */
 		spin_lock(&vn->pool_lock);
 		list_replace_init(&vn->pool[i].head, &tmp_list);
-		spin_unlock(&vn->pool_lock);
-
 		pool_len = n_decay = vn->pool[i].len;
 		WRITE_ONCE(vn->pool[i].len, 0);
+		spin_unlock(&vn->pool_lock);
 
 		/* Decay a pool by ~25% out of left objects. */
 		if (!full_decay)
@@ -2771,7 +2767,7 @@ addr_to_vb_xa(unsigned long addr)
 
 static unsigned long addr_to_vb_idx(unsigned long addr)
 {
-	addr -= VMALLOC_START & ~(VMAP_BLOCK_SIZE-1);
+	addr -= ALIGN_DOWN(VMALLOC_START, VMAP_BLOCK_SIZE);
 	addr /= VMAP_BLOCK_SIZE;
 	return addr;
 }
@@ -5166,19 +5162,44 @@ pvm_find_va_enclose_addr(unsigned long addr)
 static unsigned long
 pvm_determine_end_from_reverse(struct vmap_area **va, unsigned long align)
 {
-	unsigned long vmalloc_end = VMALLOC_END & ~(align - 1);
+	unsigned long vmalloc_end = ALIGN_DOWN(VMALLOC_END, align);
 	unsigned long addr;
 
 	if (likely(*va)) {
 		list_for_each_entry_from_reverse((*va),
 				&free_vmap_area_list, list) {
-			addr = min((*va)->va_end & ~(align - 1), vmalloc_end);
+			addr = min(ALIGN_DOWN((*va)->va_end, align), vmalloc_end);
 			if ((*va)->va_start < addr)
 				return addr;
 		}
 	}
 
 	return 0;
+}
+
+/*
+ * Return the given vmap areas to the free tree and release their KASAN
+ * shadow.  Must be called with free_vmap_area_lock held.
+ */
+static void pcpu_cleanup_vas(struct vmap_area **vas, int count)
+{
+	int area;
+
+	for (area = 0; area < count; area++) {
+		struct vmap_area *va = vas[area];
+		unsigned long orig_start = va->va_start;
+		unsigned long orig_end = va->va_end;
+		struct vmap_area *merged;
+
+		merged = merge_or_add_vmap_area_augment(va, &free_vmap_area_root,
+				&free_vmap_area_list);
+		if (merged)
+			kasan_release_vmalloc(orig_start, orig_end,
+					merged->va_start, merged->va_end,
+					KASAN_VMALLOC_PAGE_RANGE | KASAN_VMALLOC_TLB_FLUSH);
+
+		vas[area] = NULL;
+	}
 }
 
 /**
@@ -5211,11 +5232,11 @@ struct vm_struct **pcpu_get_vm_areas(const unsigned long *offsets,
 				     size_t align, gfp_t gfp)
 {
 	const unsigned long vmalloc_start = ALIGN(VMALLOC_START, align);
-	const unsigned long vmalloc_end = VMALLOC_END & ~(align - 1);
+	const unsigned long vmalloc_end = ALIGN_DOWN(VMALLOC_END, align);
 	struct vmap_area **vas, *va;
 	struct vm_struct **vms;
 	int area, area2, last_area, term_area;
-	unsigned long base, start, size, end, last_end, orig_start, orig_end;
+	unsigned long base, start, size, end, last_end;
 	bool purged = false;
 
 	/* verify parameters and allocate data structures */
@@ -5381,17 +5402,7 @@ recovery:
 	 * because they are inserted only on the final step
 	 * and when pcpu_get_vm_areas() is success.
 	 */
-	while (area--) {
-		orig_start = vas[area]->va_start;
-		orig_end = vas[area]->va_end;
-		va = merge_or_add_vmap_area_augment(vas[area], &free_vmap_area_root,
-				&free_vmap_area_list);
-		if (va)
-			kasan_release_vmalloc(orig_start, orig_end,
-				va->va_start, va->va_end,
-				KASAN_VMALLOC_PAGE_RANGE | KASAN_VMALLOC_TLB_FLUSH);
-		vas[area] = NULL;
-	}
+	pcpu_cleanup_vas(vas, area);
 
 overflow:
 	spin_unlock(&free_vmap_area_lock);
@@ -5432,18 +5443,9 @@ err_free_shadow:
 	 * hadn't been successfully added. This relies on kasan_release_vmalloc
 	 * being able to tolerate this case.
 	 */
-	for (area = 0; area < nr_vms; area++) {
-		orig_start = vas[area]->va_start;
-		orig_end = vas[area]->va_end;
-		va = merge_or_add_vmap_area_augment(vas[area], &free_vmap_area_root,
-				&free_vmap_area_list);
-		if (va)
-			kasan_release_vmalloc(orig_start, orig_end,
-				va->va_start, va->va_end,
-				KASAN_VMALLOC_PAGE_RANGE | KASAN_VMALLOC_TLB_FLUSH);
-		vas[area] = NULL;
+	pcpu_cleanup_vas(vas, nr_vms);
+	for (area = 0; area < nr_vms; area++)
 		kfree(vms[area]);
-	}
 	spin_unlock(&free_vmap_area_lock);
 	goto err_free2;
 }
@@ -5638,13 +5640,14 @@ static void __init vmap_insert_free_area(unsigned long start, unsigned long end)
 {
 	struct vmap_area *free = kmem_cache_zalloc(vmap_area_cachep, GFP_NOWAIT);
 
-	if (!WARN_ON_ONCE(!free)) {
-		free->va_start = start;
-		free->va_end = end;
-		insert_vmap_area_augment(free, NULL,
-					 &free_vmap_area_root,
-					 &free_vmap_area_list);
-	}
+	if (WARN_ON_ONCE(!free))
+		return;
+
+	free->va_start = start;
+	free->va_end = end;
+	insert_vmap_area_augment(free, NULL,
+				 &free_vmap_area_root,
+				 &free_vmap_area_list);
 }
 
 static void __init vmap_init_free_space(void)
@@ -5660,14 +5663,15 @@ static void __init vmap_init_free_space(void)
 	 *  |<--------------------------------->|
 	 */
 	for (busy = vmlist; busy; busy = busy->next) {
-		if ((unsigned long) busy->addr - vmap_start > 0)
-			vmap_insert_free_area(vmap_start,
-					      (unsigned long) busy->addr);
+		unsigned long addr = (unsigned long) busy->addr;
 
-		vmap_start = (unsigned long) busy->addr + busy->size;
+		if (addr > vmap_start)
+			vmap_insert_free_area(vmap_start, addr);
+
+		vmap_start = addr + busy->size;
 	}
 
-	if (vmap_end - vmap_start > 0)
+	if (vmap_start < vmap_end)
 		vmap_insert_free_area(vmap_start, vmap_end);
 }
 
@@ -5701,7 +5705,7 @@ static void vmap_init_nodes(void)
 			nr_vmap_nodes = n;
 			vmap_nodes = vn;
 		} else {
-			pr_err("Failed to allocate an array. Disable a node layer\n");
+			pr_warn("Failed to allocate %d vmap nodes, falling back to one node\n", n);
 		}
 	}
 #endif
