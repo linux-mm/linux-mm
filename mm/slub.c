@@ -7054,12 +7054,36 @@ void kfree_nolock(const void *object)
 }
 EXPORT_SYMBOL_GPL(kfree_nolock);
 
+static __always_inline size_t realloc_orig_size(const void *p, struct kmem_cache **s)
+{
+	struct page *page;
+	struct slab *slab;
+
+	if (is_kfence_address(p))
+		return kfence_ksize(p);
+
+	page = virt_to_page(p);
+	slab = page_slab(page);
+	if (!slab) {
+		size_t size = page_size(page);
+
+		/* Big kmalloc object */
+		WARN_ON(size <= KMALLOC_MAX_CACHE_SIZE);
+		WARN_ON(p != page_address(page));
+		return size;
+	}
+
+	if (s)
+		*s = slab->slab_cache;
+
+	return get_orig_size(slab->slab_cache, (void *)p);
+}
+
 static __always_inline __realloc_size(2) void *
 __do_krealloc(const void *p, size_t new_size, unsigned long align, gfp_t flags, int nid, kmalloc_token_t token)
 {
 	void *ret;
-	size_t ks = 0;
-	int orig_size = 0;
+	size_t ks = 0, orig_size = 0;
 	struct kmem_cache *s = NULL;
 
 	if (unlikely(ZERO_OR_NULL_PTR(p)))
@@ -7069,23 +7093,11 @@ __do_krealloc(const void *p, size_t new_size, unsigned long align, gfp_t flags, 
 	if (!kasan_check_byte(p))
 		return NULL;
 
-	if (is_kfence_address(p)) {
-		ks = orig_size = kfence_ksize(p);
-	} else {
-		struct page *page = virt_to_page(p);
-		struct slab *slab = page_slab(page);
-
-		if (!slab) {
-			/* Big kmalloc object */
-			ks = page_size(page);
-			WARN_ON(ks <= KMALLOC_MAX_CACHE_SIZE);
-			WARN_ON(p != page_address(page));
-		} else {
-			s = slab->slab_cache;
-			orig_size = get_orig_size(s, (void *)p);
-			ks = s->object_size;
-		}
-	}
+	orig_size = realloc_orig_size(p, &s);
+	if (s)
+		ks = s->object_size;
+	else
+		ks = orig_size;
 
 	/*
 	 * If reallocation is not necessary (e. g. the new size is less
@@ -7108,7 +7120,7 @@ __do_krealloc(const void *p, size_t new_size, unsigned long align, gfp_t flags, 
 	/* Zero out spare memory. */
 	if (want_init_on_alloc(flags)) {
 		kasan_disable_current();
-		if (orig_size && orig_size < new_size)
+		if (orig_size < new_size)
 			memset(kasan_reset_tag(p) + orig_size, 0, new_size - orig_size);
 		else
 			memset(kasan_reset_tag(p) + new_size, 0, ks - new_size);
@@ -7128,10 +7140,10 @@ __do_krealloc(const void *p, size_t new_size, unsigned long align, gfp_t flags, 
 
 alloc_new:
 	ret = __kmalloc_node_track_caller_noprof(PASS_KMALLOC_PARAMS(new_size, NULL, token), flags, nid, _RET_IP_);
-	if (ret && p) {
+	if (ret && !ZERO_OR_NULL_PTR(p)) {
 		/* Disable KASAN checks as the object's redzone is accessed. */
 		kasan_disable_current();
-		memcpy(ret, kasan_reset_tag(p), min(new_size, (size_t)(orig_size ?: ks)));
+		memcpy(ret, kasan_reset_tag(p), min(new_size, orig_size));
 		kasan_enable_current();
 	}
 
@@ -7297,10 +7309,10 @@ void *kvrealloc_node_align_noprof(const void *p, DECL_TOKEN_PARAMS(size, token),
 		if (!n)
 			return NULL;
 
-		if (p) {
+		if (!ZERO_OR_NULL_PTR(p)) {
 			/* We already know that `p` is not a vmalloc address. */
 			kasan_disable_current();
-			memcpy(n, kasan_reset_tag(p), min(size, ksize(p)));
+			memcpy(n, kasan_reset_tag(p), min(size, realloc_orig_size(p, NULL)));
 			kasan_enable_current();
 
 			kfree(p);
@@ -8267,7 +8279,7 @@ static int calculate_sizes(struct kmem_cache_args *args, struct kmem_cache *s)
 	s->oo = oo_make(order, size);
 	s->min = oo_make(get_order(size), size);
 
-	return !!oo_objects(s->oo);
+	return 1;
 }
 
 static void list_slab_objects(struct kmem_cache *s, struct slab *slab)
@@ -8705,7 +8717,7 @@ static int slab_memory_callback(struct notifier_block *self,
 static struct kmem_cache * __init bootstrap(struct kmem_cache *static_cache)
 {
 	int node;
-	struct kmem_cache *s = kmem_cache_zalloc(kmem_cache, GFP_NOWAIT);
+	struct kmem_cache *s = kmem_cache_alloc(kmem_cache, GFP_NOWAIT);
 	struct kmem_cache_node *n;
 
 	memcpy(s, static_cache, kmem_cache->object_size);
