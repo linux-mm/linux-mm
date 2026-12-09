@@ -720,6 +720,7 @@ struct devkmsg_user {
 	atomic64_t seq;
 	struct ratelimit_state rs;
 	struct mutex lock;
+	atomic_t contended;
 	struct printk_buffers pbufs;
 };
 
@@ -798,9 +799,17 @@ static ssize_t devkmsg_write(struct kiocb *iocb, struct iov_iter *from)
 	return ret;
 }
 
-static ssize_t devkmsg_read(struct file *file, char __user *buf,
-			    size_t count, loff_t *ppos)
+static void devkmsg_unlock(struct devkmsg_user *user)
 {
+	mutex_unlock(&user->lock);
+	/* an IOCB_NOWAIT read failed on the lock, have it retry */
+	if (atomic_xchg(&user->contended, 0))
+		wake_up_interruptible(&log_wait);
+}
+
+static ssize_t devkmsg_read(struct kiocb *iocb, struct iov_iter *to)
+{
+	struct file *file = iocb->ki_filp;
 	struct devkmsg_user *user = file->private_data;
 	char *outbuf = &user->pbufs.outbuf[0];
 	struct printk_message pmsg = {
@@ -808,15 +817,28 @@ static ssize_t devkmsg_read(struct file *file, char __user *buf,
 	};
 	ssize_t ret;
 
-	ret = mutex_lock_interruptible(&user->lock);
-	if (ret)
-		return ret;
+again:
+	if (iocb->ki_flags & IOCB_NOWAIT) {
+		if (!mutex_trylock(&user->lock)) {
+			/*
+			 * Tell the lock holder to wake log_wait when it's
+			 * done, as poll doesn't know about the lock. Recheck,
+			 * the holder may have unlocked before seeing this.
+			 */
+			atomic_xchg(&user->contended, 1);
+			if (!mutex_trylock(&user->lock))
+				return -EAGAIN;
+		}
+	} else {
+		ret = mutex_lock_interruptible(&user->lock);
+		if (ret)
+			return ret;
+	}
 
 	if (!printk_get_next_message(&pmsg, atomic64_read(&user->seq), true, false)) {
-		if (file->f_flags & O_NONBLOCK) {
-			ret = -EAGAIN;
-			goto out;
-		}
+		devkmsg_unlock(user);
+		if (file->f_flags & O_NONBLOCK || iocb->ki_flags & IOCB_NOWAIT)
+			return -EAGAIN;
 
 		/*
 		 * Guarantee this task is visible on the waitqueue before
@@ -829,10 +851,11 @@ static ssize_t devkmsg_read(struct file *file, char __user *buf,
 		 * This pairs with __wake_up_klogd:A.
 		 */
 		ret = wait_event_interruptible(log_wait,
-				printk_get_next_message(&pmsg, atomic64_read(&user->seq), true,
-							false)); /* LMM(devkmsg_read:A) */
+				prb_read_valid(prb, atomic64_read(&user->seq),
+					       NULL)); /* LMM(devkmsg_read:A) */
 		if (ret)
-			goto out;
+			return ret;
+		goto again;
 	}
 
 	if (pmsg.dropped) {
@@ -844,18 +867,18 @@ static ssize_t devkmsg_read(struct file *file, char __user *buf,
 
 	atomic64_set(&user->seq, pmsg.seq + 1);
 
-	if (pmsg.outbuf_len > count) {
+	if (pmsg.outbuf_len > iov_iter_count(to)) {
 		ret = -EINVAL;
 		goto out;
 	}
 
-	if (copy_to_user(buf, outbuf, pmsg.outbuf_len)) {
+	if (copy_to_iter(outbuf, pmsg.outbuf_len, to) != pmsg.outbuf_len) {
 		ret = -EFAULT;
 		goto out;
 	}
 	ret = pmsg.outbuf_len;
 out:
-	mutex_unlock(&user->lock);
+	devkmsg_unlock(user);
 	return ret;
 }
 
@@ -941,6 +964,7 @@ static int devkmsg_open(struct inode *inode, struct file *file)
 	ratelimit_set_flags(&user->rs, RATELIMIT_MSG_ON_RELEASE);
 
 	mutex_init(&user->lock);
+	atomic_set(&user->contended, 0);
 
 	atomic64_set(&user->seq, prb_first_valid_seq(prb));
 
@@ -961,7 +985,7 @@ static int devkmsg_release(struct inode *inode, struct file *file)
 
 const struct file_operations kmsg_fops = {
 	.open = devkmsg_open,
-	.read = devkmsg_read,
+	.read_iter = devkmsg_read,
 	.write_iter = devkmsg_write,
 	.llseek = devkmsg_llseek,
 	.poll = devkmsg_poll,
