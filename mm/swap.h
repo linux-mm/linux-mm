@@ -29,12 +29,15 @@ struct swap_io_ctx;
 					  SWAP_CACHE_PFN_BITS) > SWAP_COUNT_MIN_BITS)
 
 #ifdef CONFIG_THP_SWAP
-#define SWAPFILE_CLUSTER	HPAGE_PMD_NR
+#define SWAPFILE_CLUSTER_ORDER	HPAGE_PMD_ORDER
 #define swap_entry_order(order)	(order)
 #else
-#define SWAPFILE_CLUSTER	256
+#define SWAPFILE_CLUSTER_ORDER	8
 #define swap_entry_order(order)	0
 #endif
+
+#define SWAPFILE_CLUSTER (1 << SWAPFILE_CLUSTER_ORDER)
+#define SWAPFILE_CLUSTER_ORDERS_MASK GENMASK(SWAPFILE_CLUSTER_ORDER, 0)
 
 extern struct swap_info_struct *swap_info[];
 

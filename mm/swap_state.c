@@ -548,8 +548,12 @@ struct folio *__swap_cache_alloc_folio(swp_entry_t targ_entry, gfp_t gfp,
 	order = highest_order(orders);
 
 	/* orders must be non-zero, and must not exceed cluster size. */
-	if (WARN_ON_ONCE(!orders || (1UL << order) > SWAPFILE_CLUSTER))
-		return ERR_PTR(-EINVAL);
+	if (WARN_ON_ONCE(!orders || (1UL << order) > SWAPFILE_CLUSTER)) {
+		orders = orders & SWAPFILE_CLUSTER_ORDERS_MASK;
+		if (!orders)
+			return ERR_PTR(-EINVAL);
+		order = highest_order(orders);
+	}
 
 	do {
 		ret = __swap_cache_alloc(ci, targ_entry, gfp, order,
