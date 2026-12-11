@@ -4474,8 +4474,8 @@ void *vrealloc_node_align_noprof(const void *p, size_t size, unsigned long align
 
 			vm_area_free_pages(vm, new_nr_pages, old_nr_pages);
 		}
+		kasan_vrealloc(p, vm, size);
 		vm->requested_size = size;
-		kasan_vrealloc(p, old_size, size);
 		return (void *)p;
 	}
 
@@ -4488,8 +4488,8 @@ void *vrealloc_node_align_noprof(const void *p, size_t size, unsigned long align
 		 * already been zeroed at initial allocation time or during
 		 * realloc shrink time.
 		 */
+		kasan_vrealloc(p, vm, size);
 		vm->requested_size = size;
-		kasan_vrealloc(p, old_size, size);
 		return (void *)p;
 	}
 
