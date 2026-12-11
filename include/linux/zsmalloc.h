@@ -51,7 +51,7 @@ void zs_destroy_pool(struct zs_pool *pool);
 
 int zs_store(struct zs_pool *pool, struct zs_handle *handle, const void *src,
 	     size_t size, gfp_t flags, const int nid);
-void zs_free(struct zs_pool *pool, struct zs_handle *handle);
+void zs_free(struct zs_pool *pool, struct zs_handle **handles, unsigned int nr);
 void zs_rebind_handle(struct zs_pool *pool, struct zs_handle *dst,
 		      struct zs_handle *src);
 

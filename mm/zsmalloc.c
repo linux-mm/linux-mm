@@ -1518,14 +1518,16 @@ static struct zspage *zs_free_obj_locked(struct zs_pool *pool,
 	return NULL;
 }
 
-void zs_free(struct zs_pool *pool, struct zs_handle *handle)
+static unsigned long __zs_free(struct zs_pool *pool,
+			       struct zs_handle *handle,
+			       struct list_head *zspages)
 {
 	struct zspage *zspage_to_free;
 	struct size_class *class;
 	unsigned long obj;
 
 	if (!zs_handle_is_allocated(handle))
-		return;
+		return 0;
 
 	zs_class_lookup_lock(pool);
 	obj = handle_to_obj(handle);
@@ -1536,10 +1538,42 @@ void zs_free(struct zs_pool *pool, struct zs_handle *handle)
 	zspage_to_free = zs_free_obj_locked(pool, class, handle);
 	spin_unlock(&class->lock);
 
-	if (zspage_to_free) {
-		__free_zspage_lockless(zspage_to_free);
-		atomic_long_sub(class->pages_per_zspage, &pool->pages_allocated);
-	}
+	if (!zspage_to_free)
+		return 0;
+
+	list_add(&zspage_to_free->list, zspages);
+	return class->pages_per_zspage;
+}
+
+/**
+ * zs_free() - Free one or more allocated objects from a pool.
+ * @pool: pool the objects belong to
+ * @handles: array of @nr handles to free
+ * @nr: number of handles in @handles
+ *
+ * Frees each allocated handle in @handles and resets it to unallocated,
+ * skipping any unallocated handles.  Defers returning freed zspages to the
+ * page allocator and batches the @pool->pages_allocated update until after
+ * releasing class locks.
+ *
+ * The caller must guarantee that all handles belong to @pool, that no
+ * concurrent zs_free() or zs_rebind_handle() operates on any handle in
+ * @handles, and that @handles contains no duplicate allocated handles.
+ */
+void zs_free(struct zs_pool *pool, struct zs_handle **handles, unsigned int nr)
+{
+	LIST_HEAD(zspages);
+	unsigned long nr_freed = 0;
+	struct zspage *zspage, *tmp;
+	unsigned int i;
+
+	for (i = 0; i < nr; i++)
+		nr_freed += __zs_free(pool, handles[i], &zspages);
+
+	list_for_each_entry_safe(zspage, tmp, &zspages, list)
+		__free_zspage_lockless(zspage);
+	if (nr_freed)
+		atomic_long_sub(nr_freed, &pool->pages_allocated);
 }
 EXPORT_SYMBOL_GPL(zs_free);
 
