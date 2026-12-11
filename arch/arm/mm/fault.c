@@ -15,8 +15,8 @@
 #include <linux/page-flags.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/debug.h>
+#include <linux/string_choices.h>
 #include <linux/highmem.h>
-#include <linux/perf_event.h>
 #include <linux/kfence.h>
 
 #include <asm/system_misc.h>
@@ -382,8 +382,6 @@ do_page_fault(unsigned long addr, unsigned int fsr, struct pt_regs *regs)
 					 mm, addr, fsr, regs);
 	}
 
-	perf_sw_event(PERF_COUNT_SW_PAGE_FAULTS, 1, regs, addr);
-
 	/*
 	 * Privileged access aborts with CONFIG_CPU_TTBR0_PAN enabled are
 	 * routed via the translation fault mechanism. Check whether uaccess
@@ -445,7 +443,7 @@ retry:
 		goto bad_area;
 	}
 
-	fault = handle_mm_fault(vma, addr & PAGE_MASK, flags, regs);
+	fault = handle_mm_fault(vma, addr, flags, regs);
 
 	/* If we need to retry but a fatal signal is pending, handle the
 	 * signal first. We do not need to release the mmap_lock because
