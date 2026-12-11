@@ -4231,7 +4231,8 @@ static void free_mem_cgroup_per_node_info(struct mem_cgroup_per_node *pn)
 	kfree(pn);
 }
 
-static bool alloc_mem_cgroup_per_node_info(struct mem_cgroup *memcg, int node)
+static bool alloc_mem_cgroup_per_node_info(struct mem_cgroup *memcg, int node,
+					   bool root)
 {
 	struct mem_cgroup_per_node *pn;
 
@@ -4253,7 +4254,9 @@ static bool alloc_mem_cgroup_per_node_info(struct mem_cgroup *memcg, int node)
 	INIT_LIST_HEAD(&pn->objcg_list);
 
 	lruvec_init(&pn->lruvec);
-	xa_init_flags(&pn->shrinker_units, XA_FLAGS_LOCK_IRQ);
+	/* Any task allocating a shrinker installs root's units: no charge. */
+	xa_init_flags(&pn->shrinker_units, root ? XA_FLAGS_LOCK_IRQ :
+		      XA_FLAGS_LOCK_IRQ | XA_FLAGS_ACCOUNT);
 	pn->memcg = memcg;
 
 	memcg->nodeinfo[node] = pn;
@@ -4331,7 +4334,7 @@ static struct mem_cgroup *mem_cgroup_alloc(struct mem_cgroup *parent)
 	}
 
 	for_each_node(node)
-		if (!alloc_mem_cgroup_per_node_info(memcg, node))
+		if (!alloc_mem_cgroup_per_node_info(memcg, node, !parent))
 			goto fail;
 
 	if (memcg_wb_domain_init(memcg, GFP_KERNEL))
