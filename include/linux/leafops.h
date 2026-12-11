@@ -355,7 +355,7 @@ static inline pte_marker softleaf_to_marker(softleaf_t entry)
 static inline bool softleaf_has_pfn(softleaf_t entry)
 {
 	/* Make sure the swp offset can always store the needed fields. */
-	BUILD_BUG_ON(SWP_TYPE_SHIFT < SWP_PFN_BITS);
+	BUILD_BUG_ON(SWP_TYPE_SHIFT < SWP_PFN_BITS_MAX);
 
 	if (softleaf_is_migration(entry))
 		return true;
