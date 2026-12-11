@@ -1490,18 +1490,15 @@ static inline void obj_class_get_and_lock(struct zs_pool *pool,
 	obj_get_locked(pool, *classp, handle, objp, zspagep);
 }
 
-void zs_free(struct zs_pool *pool, struct zs_handle *handle)
+static struct zspage *zs_free_obj_locked(struct zs_pool *pool,
+					 struct size_class *class,
+					 struct zs_handle *handle)
 {
 	struct zspage *zspage;
 	unsigned long obj;
-	struct size_class *class;
 	int fullness;
-	struct zspage *zspage_to_free = NULL;
 
-	if (!zs_handle_is_allocated(handle))
-		return;
-
-	obj_class_get_and_lock(pool, handle, &obj, &zspage, &class);
+	obj_get_locked(pool, class, handle, &obj, &zspage);
 
 	class_stat_sub(class, ZS_OBJS_INUSE, 1);
 	obj_free(class->size, obj);
@@ -1513,12 +1510,30 @@ void zs_free(struct zs_pool *pool, struct zs_handle *handle)
 			remove_zspage(class, zspage);
 			class_stat_sub(class, ZS_OBJS_ALLOCATED,
 				       class->objs_per_zspage);
-			zspage_to_free = zspage;
-		} else {
-			kick_deferred_free(pool);
+			return zspage;
 		}
+		kick_deferred_free(pool);
 	}
 
+	return NULL;
+}
+
+void zs_free(struct zs_pool *pool, struct zs_handle *handle)
+{
+	struct zspage *zspage_to_free;
+	struct size_class *class;
+	unsigned long obj;
+
+	if (!zs_handle_is_allocated(handle))
+		return;
+
+	zs_class_lookup_lock(pool);
+	obj = handle_to_obj(handle);
+	class = pool->size_class[zs_obj_class_idx(obj)];
+	zs_class_lookup_unlock(pool);
+
+	spin_lock(&class->lock);
+	zspage_to_free = zs_free_obj_locked(pool, class, handle);
 	spin_unlock(&class->lock);
 
 	if (zspage_to_free) {
