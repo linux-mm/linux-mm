@@ -1452,10 +1452,14 @@ static inline void obj_class_get_and_lock(struct zs_pool *pool,
 	read_lock(&pool->lock);
 	obj = handle_to_obj(handle);
 	obj_to_zpdesc(obj, &f_zpdesc);
-	*zspagep = get_zspage(f_zpdesc);
-	*classp = zspage_class(pool, *zspagep);
-	spin_lock(&(*classp)->lock);
+	*classp = zspage_class(pool, get_zspage(f_zpdesc));
 	read_unlock(&pool->lock);
+
+	spin_lock(&(*classp)->lock);
+	/* Re-read under class->lock: PFN is now stable vs migration. */
+	obj = handle_to_obj(handle);
+	obj_to_zpdesc(obj, &f_zpdesc);
+	*zspagep = get_zspage(f_zpdesc);
 	*objp = obj;
 }
 #endif
