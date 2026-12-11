@@ -1444,6 +1444,28 @@ static inline unsigned int zs_obj_class_idx(unsigned long obj)
 #endif
 
 /*
+ * Resolve @handle to its encoded obj value and zspage under class->lock.
+ * Holding class->lock blocks compaction and migration, so the PFN is stable.
+ */
+static inline void obj_get_locked(struct zs_pool *pool,
+				  struct size_class *class,
+				  const struct zs_handle *handle,
+				  unsigned long *objp,
+				  struct zspage **zspagep)
+{
+	struct zpdesc *f_zpdesc;
+	unsigned long obj;
+
+	lockdep_assert_held(&class->lock);
+
+	obj = handle_to_obj(handle);
+	obj_to_zpdesc(obj, &f_zpdesc);
+	*zspagep = get_zspage(f_zpdesc);
+	VM_WARN_ON_ONCE(zspage_class(pool, *zspagep) != class);
+	*objp = obj;
+}
+
+/*
  * Resolve @handle to its zspage / size_class and acquire class->lock.
  *
  * class_idx is invariant across compaction and page migration, so once
@@ -1457,7 +1479,6 @@ static inline void obj_class_get_and_lock(struct zs_pool *pool,
 					  struct size_class **classp)
 	__acquires(&(*classp)->lock)
 {
-	struct zpdesc *f_zpdesc;
 	unsigned long obj;
 
 	zs_class_lookup_lock(pool);
@@ -1466,11 +1487,7 @@ static inline void obj_class_get_and_lock(struct zs_pool *pool,
 	zs_class_lookup_unlock(pool);
 
 	spin_lock(&(*classp)->lock);
-	/* Re-read under class->lock: PFN is now stable vs migration. */
-	obj = handle_to_obj(handle);
-	obj_to_zpdesc(obj, &f_zpdesc);
-	*zspagep = get_zspage(f_zpdesc);
-	*objp = obj;
+	obj_get_locked(pool, *classp, handle, objp, zspagep);
 }
 
 void zs_free(struct zs_pool *pool, struct zs_handle *handle)
