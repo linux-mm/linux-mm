@@ -834,10 +834,11 @@ static void __zswap_entry_free(struct zswap_pool *pool,
 	if (WARN_ON_ONCE(!pool))
 		return;
 
+	zs_free(pool->zs_pool, handles, nr);
+
 	for (i = 0; i < nr; i++) {
 		entry = zswap_entry_from_handle(handles[i]);
 
-		zs_free(pool->zs_pool, &handles[i], 1);
 		if (entry->objcg) {
 			obj_cgroup_uncharge_zswap(entry->objcg, entry->length);
 			obj_cgroup_put(entry->objcg);
