@@ -537,6 +537,25 @@ void folio_add_lru_vma(struct folio *folio, struct vm_area_struct *vma)
 		folio_add_lru(folio);
 }
 
+#ifdef CONFIG_LRU_GEN
+/* with MGLRU, add the folio to the head of the oldest generation */
+static inline void lruvec_add_deactivated_folio(struct lruvec *lruvec,
+						struct folio *folio)
+{
+	int type = folio_is_file_lru(folio);
+	unsigned long seq = lruvec->lrugen.min_seq[type];
+
+	if (!lru_gen_add_folio(lruvec, folio, MIN_SEQ_UNBOUNDED, seq, false))
+		lruvec_add_folio(lruvec, folio);
+}
+#else
+static inline void lruvec_add_deactivated_folio(struct lruvec *lruvec,
+						struct folio *folio)
+{
+	lruvec_add_folio(lruvec, folio);
+}
+#endif
+
 /*
  * If the folio cannot be invalidated, it is moved to the
  * inactive list to speed up its reclaim.  It is moved to the
@@ -581,7 +600,7 @@ static void lru_deactivate_file(struct lruvec *lruvec, struct folio *folio)
 		 * race window is _really_ small and  it's not a critical
 		 * problem.
 		 */
-		lruvec_add_folio(lruvec, folio);
+		lruvec_add_deactivated_folio(lruvec, folio);
 		folio_set_reclaim(folio);
 	} else {
 		/*
@@ -598,25 +617,6 @@ static void lru_deactivate_file(struct lruvec *lruvec, struct folio *folio)
 				     nr_pages);
 	}
 }
-
-#ifdef CONFIG_LRU_GEN
-/* with MGLRU, add the folio to the head of the oldest generation */
-static inline void lruvec_add_deactivated_folio(struct lruvec *lruvec,
-						struct folio *folio)
-{
-	int type = folio_is_file_lru(folio);
-	unsigned long seq = lruvec->lrugen.min_seq[type];
-
-	if (!lru_gen_add_folio(lruvec, folio, MIN_SEQ_UNBOUNDED, seq, false))
-		lruvec_add_folio(lruvec, folio);
-}
-#else
-static inline void lruvec_add_deactivated_folio(struct lruvec *lruvec,
-						struct folio *folio)
-{
-	lruvec_add_folio(lruvec, folio);
-}
-#endif
 
 static void lru_deactivate(struct lruvec *lruvec, struct folio *folio)
 {
