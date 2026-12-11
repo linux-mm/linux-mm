@@ -837,7 +837,7 @@ static void __zswap_entry_free(struct zswap_pool *pool,
 	for (i = 0; i < nr; i++) {
 		entry = zswap_entry_from_handle(handles[i]);
 
-		zs_free(pool->zs_pool, handles[i]);
+		zs_free(pool->zs_pool, &handles[i], 1);
 		if (entry->objcg) {
 			obj_cgroup_uncharge_zswap(entry->objcg, entry->length);
 			obj_cgroup_put(entry->objcg);
@@ -1585,6 +1585,7 @@ static bool zswap_store_page(struct folio *folio, long index,
 {
 	swp_entry_t page_swpentry = folio_swap_entry(folio, index);
 	struct zswap_entry *entry, *old;
+	struct zs_handle *handle;
 
 	/* allocate entry */
 	entry = zswap_entry_cache_alloc(GFP_KERNEL, folio_nid(folio));
@@ -1657,7 +1658,8 @@ static bool zswap_store_page(struct folio *folio, long index,
 	return true;
 
 store_failed:
-	zs_free(pool->zs_pool, &entry->handle);
+	handle = &entry->handle;
+	zs_free(pool->zs_pool, &handle, 1);
 compress_failed:
 	zswap_entry_cache_free(entry);
 	return false;
