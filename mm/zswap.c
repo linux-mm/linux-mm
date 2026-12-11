@@ -1818,25 +1818,67 @@ int zswap_load(struct folio *folio)
 	return 0;
 }
 
-void zswap_invalidate(int type, pgoff_t offset, unsigned long nr_entries)
+static __always_inline void __zswap_invalidate(int type, pgoff_t offset,
+					       unsigned long nr_entries,
+					       struct zs_handle **handles)
 {
+	struct zswap_pool *current_pool = NULL, *pool;
 	struct zswap_entry *entry;
 	struct xarray *tree;
+	unsigned int nr = 0;
 	unsigned long i;
-
-	if (zswap_never_enabled())
-		return;
 
 	for (i = 0; i < nr_entries; i++) {
 		tree = zswap_tree(type, offset + i);
-
 		if (xa_empty(tree))
 			continue;
 
 		entry = xa_erase(tree, offset + i);
-		if (entry)
-			zswap_entry_free(entry);
+		if (!entry)
+			continue;
+
+		pool = zswap_entry_pool(entry);
+		if (nr && pool != current_pool) {
+			__zswap_entry_free(current_pool, handles, nr);
+			nr = 0;
+		}
+
+		current_pool = pool;
+		handles[nr++] = &entry->handle;
 	}
+
+	if (nr)
+		__zswap_entry_free(current_pool, handles, nr);
+}
+
+/* Keep noinline to keep handles[] off the single-entry stack frame. */
+static noinline void zswap_invalidate_many(int type, pgoff_t offset,
+					   unsigned long nr_entries)
+{
+	struct zs_handle *handles[SWAP_CLUSTER_MAX];
+	unsigned long chunk;
+
+	while (nr_entries) {
+		chunk = min_t(unsigned long, nr_entries, ARRAY_SIZE(handles));
+
+		__zswap_invalidate(type, offset, chunk, handles);
+		offset += chunk;
+		nr_entries -= chunk;
+	}
+}
+
+void zswap_invalidate(int type, pgoff_t offset, unsigned long nr_entries)
+{
+	struct zs_handle *handle;
+
+	if (zswap_never_enabled())
+		return;
+
+	/* Avoid the stack batch buffer in the single-entry path. */
+	if (nr_entries > 1)
+		zswap_invalidate_many(type, offset, nr_entries);
+	else if (nr_entries == 1)
+		__zswap_invalidate(type, offset, 1, &handle);
 }
 
 int zswap_swapon(int type, unsigned long nr_pages)
