@@ -231,6 +231,12 @@ static struct zswap_pool *zswap_entry_pool(struct zswap_entry *entry)
 	return xa_load(&zswap_pools, entry->pool_idx);
 }
 
+static inline struct zswap_entry *
+zswap_entry_from_handle(struct zs_handle *handle)
+{
+	return container_of(handle, struct zswap_entry, handle);
+}
+
 static struct xarray *zswap_trees[MAX_SWAPFILES];
 static unsigned int nr_zswap_trees[MAX_SWAPFILES];
 
@@ -469,9 +475,14 @@ static void zswap_pool_get(struct zswap_pool *pool)
 	percpu_ref_get(&pool->ref);
 }
 
+static void zswap_pool_put_many(struct zswap_pool *pool, unsigned long nr)
+{
+	percpu_ref_put_many(&pool->ref, nr);
+}
+
 static void zswap_pool_put(struct zswap_pool *pool)
 {
-	percpu_ref_put(&pool->ref);
+	zswap_pool_put_many(pool, 1);
 }
 
 static struct zswap_pool *__zswap_pool_current(void)
@@ -780,27 +791,51 @@ static void zswap_entry_cache_free(struct zswap_entry *entry)
 }
 
 /*
- * Carries out the common pattern of freeing an entry's zsmalloc allocation,
- * freeing the entry itself, and decrementing the number of stored pages.
+ * Carries out the common pattern of freeing entries' zsmalloc allocations,
+ * freeing the entries themselves, and decrementing the number of stored pages.
+ * All entries in @handles must belong to @pool.
  */
-static void zswap_entry_free(struct zswap_entry *entry)
+static void __zswap_entry_free(struct zswap_pool *pool,
+			       struct zs_handle **handles, unsigned int nr)
 {
-	struct zswap_pool *pool = zswap_entry_pool(entry);
+	struct zswap_entry *entry;
+	unsigned long nr_incomp = 0;
+	unsigned int i;
 
-	zswap_lru_del(entry);
+	for (i = 0; i < nr; i++)
+		zswap_lru_del(zswap_entry_from_handle(handles[i]));
+
+	/*
+	 * Entries are unlinked from LRU, but leaked: zsmalloc may still
+	 * reference entry->handle.
+	 */
 	if (WARN_ON_ONCE(!pool))
 		return;
 
-	zs_free(pool->zs_pool, &entry->handle);
-	zswap_pool_put(pool);
-	if (entry->objcg) {
-		obj_cgroup_uncharge_zswap(entry->objcg, entry->length);
-		obj_cgroup_put(entry->objcg);
+	for (i = 0; i < nr; i++) {
+		entry = zswap_entry_from_handle(handles[i]);
+
+		zs_free(pool->zs_pool, handles[i]);
+		if (entry->objcg) {
+			obj_cgroup_uncharge_zswap(entry->objcg, entry->length);
+			obj_cgroup_put(entry->objcg);
+		}
+		if (entry->length == PAGE_SIZE)
+			nr_incomp++;
+		zswap_entry_cache_free(entry);
 	}
-	if (entry->length == PAGE_SIZE)
-		atomic_long_dec(&zswap_stored_incompressible_pages);
-	zswap_entry_cache_free(entry);
-	atomic_long_dec(&zswap_stored_pages);
+
+	zswap_pool_put_many(pool, nr);
+	if (nr_incomp)
+		atomic_long_sub(nr_incomp, &zswap_stored_incompressible_pages);
+	atomic_long_sub(nr, &zswap_stored_pages);
+}
+
+static void zswap_entry_free(struct zswap_entry *entry)
+{
+	struct zs_handle *handle = &entry->handle;
+
+	__zswap_entry_free(zswap_entry_pool(entry), &handle, 1);
 }
 
 /*********************************
