@@ -719,15 +719,38 @@ static void zswap_lru_add(struct zswap_entry *entry)
 	rcu_read_unlock();
 }
 
-static void zswap_lru_del(struct zswap_entry *entry)
+static void zswap_lru_del(struct zs_handle **handles, unsigned int nr)
 {
-	int nid = entry_to_nid(entry);
-	struct mem_cgroup *memcg;
+	struct mem_cgroup *memcg, *locked_memcg;
+	struct zswap_entry *entry;
+	struct list_lru_one *l;
+	unsigned int i = 0;
+	int nid;
 
 	rcu_read_lock();
-	memcg = obj_cgroup_memcg(entry->objcg);
-	/* will always succeed */
-	list_lru_del(&zswap_list_lru, &entry->lru, nid, memcg);
+	while (i < nr) {
+		entry = zswap_entry_from_handle(handles[i]);
+		memcg = obj_cgroup_memcg(entry->objcg);
+		locked_memcg = memcg;
+		nid = entry_to_nid(entry);
+
+		/*
+		 * Keep @memcg separate from @locked_memcg so entries still
+		 * referencing a reparented @memcg stay in this batch. This is
+		 * race-free as reparenting moves all of @memcg's entries under
+		 * the list_lru locks, and l->lock prevents @l from being
+		 * reparented.
+		 */
+		l = list_lru_lock(&zswap_list_lru, nid, &locked_memcg);
+		do {
+			__list_lru_del(&zswap_list_lru, l, &entry->lru, nid);
+			if (++i == nr)
+				break;
+			entry = zswap_entry_from_handle(handles[i]);
+		} while (entry_to_nid(entry) == nid &&
+			 obj_cgroup_memcg(entry->objcg) == memcg);
+		list_lru_unlock(l);
+	}
 	rcu_read_unlock();
 }
 
@@ -802,8 +825,7 @@ static void __zswap_entry_free(struct zswap_pool *pool,
 	unsigned long nr_incomp = 0;
 	unsigned int i;
 
-	for (i = 0; i < nr; i++)
-		zswap_lru_del(zswap_entry_from_handle(handles[i]));
+	zswap_lru_del(handles, nr);
 
 	/*
 	 * Entries are unlinked from LRU, but leaked: zsmalloc may still
