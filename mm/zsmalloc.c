@@ -37,6 +37,7 @@
 #include <linux/slab.h>
 #include <linux/scatterlist.h>
 #include <linux/spinlock.h>
+#include <linux/sort.h>
 #include <linux/sprintf.h>
 #include <linux/shrinker.h>
 #include <linux/types.h>
@@ -1408,70 +1409,145 @@ static unsigned int obj_to_class_idx(unsigned long obj)
 #endif
 
 /*
- * Resolve @handle to its zspage / size_class and acquire class->lock.
- *
- * When class_idx is encoded in obj (ZS_OBJ_CLASS_BITS > 0), it is
- * invariant under page migration, so the handle can be read locklessly
- * to pick the size_class.  Once class->lock is held migration is
- * blocked and the handle is re-read to obtain a stable PFN.
- *
- * Otherwise (32-bit, or 64-bit fallback paths like UML where the
- * encoding is disabled), fall back to pool->lock for the lookup.
+ * Resolve an object's immutable size class index.  When class_idx is
+ * encoded in obj, this is lockless; otherwise pool->lock must be held
+ * across the lookup so page migration/compaction cannot move the zpdesc.
  */
 #if ZS_OBJ_CLASS_BITS > 0
-static inline void obj_class_get_and_lock(struct zs_pool *pool,
-					  const struct zs_handle *handle,
-					  unsigned long *objp,
-					  struct zspage **zspagep,
-					  struct size_class **classp)
-	__acquires(&(*classp)->lock)
-{
-	struct zpdesc *f_zpdesc;
-	unsigned long obj;
+static inline void zs_class_lookup_lock(struct zs_pool *pool) {}
 
-	obj = handle_to_obj(handle);
-	*classp = pool->size_class[obj_to_class_idx(obj)];
-	spin_lock(&(*classp)->lock);
-	/* Re-read under class->lock: PFN is now stable vs migration. */
-	obj = handle_to_obj(handle);
-	obj_to_zpdesc(obj, &f_zpdesc);
-	*zspagep = get_zspage(f_zpdesc);
-	*objp = obj;
+static inline void zs_class_lookup_unlock(struct zs_pool *pool) {}
+
+static inline unsigned int zs_obj_class_idx(unsigned long obj)
+{
+	return obj_to_class_idx(obj);
 }
 #else
-static inline void obj_class_get_and_lock(struct zs_pool *pool,
-					  const struct zs_handle *handle,
-					  unsigned long *objp,
-					  struct zspage **zspagep,
-					  struct size_class **classp)
-	__acquires(&(*classp)->lock)
+static inline void zs_class_lookup_lock(struct zs_pool *pool)
+	__acquires_shared(&pool->lock)
+{
+	read_lock(&pool->lock);
+}
+
+static inline void zs_class_lookup_unlock(struct zs_pool *pool)
+	__releases_shared(&pool->lock)
+{
+	read_unlock(&pool->lock);
+}
+
+static inline unsigned int zs_obj_class_idx(unsigned long obj)
 {
 	struct zpdesc *f_zpdesc;
-	unsigned long obj;
 
-	read_lock(&pool->lock);
-	obj = handle_to_obj(handle);
 	obj_to_zpdesc(obj, &f_zpdesc);
-	*zspagep = get_zspage(f_zpdesc);
-	*classp = zspage_class(pool, *zspagep);
-	spin_lock(&(*classp)->lock);
-	read_unlock(&pool->lock);
-	*objp = obj;
+	return get_zspage(f_zpdesc)->class;
 }
 #endif
 
-void zs_free(struct zs_pool *pool, struct zs_handle *handle)
+/*
+ * Resolve @handle to its encoded obj value and zspage under class->lock.
+ * Holding class->lock blocks compaction and migration, so the PFN is stable.
+ */
+static inline void obj_get_locked(struct zs_pool *pool,
+				  struct size_class *class,
+				  const struct zs_handle *handle,
+				  unsigned long *objp,
+				  struct zspage **zspagep)
+{
+	struct zpdesc *f_zpdesc;
+	unsigned long obj;
+
+	lockdep_assert_held(&class->lock);
+
+	obj = handle_to_obj(handle);
+	obj_to_zpdesc(obj, &f_zpdesc);
+	*zspagep = get_zspage(f_zpdesc);
+	VM_WARN_ON_ONCE(zspage_class(pool, *zspagep) != class);
+	*objp = obj;
+}
+
+/*
+ * Resolve @handle to its zspage / size_class and acquire class->lock.
+ *
+ * class_idx is invariant across compaction and page migration, so once
+ * it is resolved we can acquire class->lock and re-read @handle to
+ * obtain a stable PFN and zspage.
+ */
+static inline void obj_class_get_and_lock(struct zs_pool *pool,
+					  const struct zs_handle *handle,
+					  unsigned long *objp,
+					  struct zspage **zspagep,
+					  struct size_class **classp)
+	__acquires(&(*classp)->lock)
+{
+	unsigned long obj;
+
+	zs_class_lookup_lock(pool);
+	obj = handle_to_obj(handle);
+	*classp = pool->size_class[zs_obj_class_idx(obj)];
+	zs_class_lookup_unlock(pool);
+
+	spin_lock(&(*classp)->lock);
+	obj_get_locked(pool, *classp, handle, objp, zspagep);
+}
+
+#define ZS_FREE_BATCH_MAX	32
+
+struct zs_free_item {
+	u16 handle_idx;
+	u16 class_idx;
+} __aligned(4);
+
+static int zs_free_item_cmp(const void *a, const void *b)
+{
+	const struct zs_free_item *ia = a;
+	const struct zs_free_item *ib = b;
+
+	return (int)ia->class_idx - (int)ib->class_idx;
+}
+
+static __always_inline unsigned int
+zs_free_prepare_items(struct zs_pool *pool, struct zs_handle **handles,
+		      unsigned int nr, struct zs_free_item *items)
+{
+	unsigned int i, nr_valid = 0;
+	bool sorted = true;
+	unsigned long obj;
+	u16 class_idx;
+
+	BUILD_BUG_ON(ZS_FREE_BATCH_MAX - 1 > U16_MAX);
+	BUILD_BUG_ON(ZS_SIZE_CLASSES - 1 > U16_MAX);
+
+	zs_class_lookup_lock(pool);
+	for (i = 0; i < nr; i++) {
+		if (!zs_handle_is_allocated(handles[i]))
+			continue;
+
+		obj = handle_to_obj(handles[i]);
+		class_idx = zs_obj_class_idx(obj);
+		items[nr_valid].handle_idx = i;
+		items[nr_valid].class_idx = class_idx;
+		if (nr_valid && class_idx < items[nr_valid - 1].class_idx)
+			sorted = false;
+		nr_valid++;
+	}
+	zs_class_lookup_unlock(pool);
+
+	if (!sorted)
+		sort(items, nr_valid, sizeof(*items), zs_free_item_cmp, NULL);
+
+	return nr_valid;
+}
+
+static struct zspage *zs_free_obj_locked(struct zs_pool *pool,
+					 struct size_class *class,
+					 struct zs_handle *handle)
 {
 	struct zspage *zspage;
 	unsigned long obj;
-	struct size_class *class;
 	int fullness;
-	struct zspage *zspage_to_free = NULL;
 
-	if (!zs_handle_is_allocated(handle))
-		return;
-
-	obj_class_get_and_lock(pool, handle, &obj, &zspage, &class);
+	obj_get_locked(pool, class, handle, &obj, &zspage);
 
 	class_stat_sub(class, ZS_OBJS_INUSE, 1);
 	obj_free(class->size, obj);
@@ -1483,18 +1559,103 @@ void zs_free(struct zs_pool *pool, struct zs_handle *handle)
 			remove_zspage(class, zspage);
 			class_stat_sub(class, ZS_OBJS_ALLOCATED,
 				       class->objs_per_zspage);
-			zspage_to_free = zspage;
-		} else {
-			kick_deferred_free(pool);
+			return zspage;
 		}
+		kick_deferred_free(pool);
 	}
 
-	spin_unlock(&class->lock);
+	return NULL;
+}
 
-	if (zspage_to_free) {
-		__free_zspage_lockless(zspage_to_free);
-		atomic_long_sub(class->pages_per_zspage, &pool->pages_allocated);
+static __always_inline unsigned long
+__zs_free(struct zs_pool *pool, struct zs_handle **handles, unsigned int nr,
+	  struct zs_free_item *items, struct list_head *zspages)
+{
+	struct zspage *zspage_to_free;
+	unsigned long nr_freed = 0;
+	struct size_class *class;
+	struct zs_handle *handle;
+	unsigned int nr_valid;
+	unsigned int i = 0;
+	u16 class_idx;
+
+	nr_valid = zs_free_prepare_items(pool, handles, nr, items);
+
+	while (i < nr_valid) {
+		class_idx = items[i].class_idx;
+		class = pool->size_class[class_idx];
+		spin_lock(&class->lock);
+		do {
+			handle = handles[items[i].handle_idx];
+			zspage_to_free = zs_free_obj_locked(pool, class,
+							    handle);
+			if (!zspage_to_free)
+				continue;
+
+			nr_freed += class->pages_per_zspage;
+			list_add(&zspage_to_free->list, zspages);
+		} while (++i < nr_valid && items[i].class_idx == class_idx);
+		spin_unlock(&class->lock);
 	}
+
+	return nr_freed;
+}
+
+/*
+ * Keep noinline so items[] stays off the nr == 1 path and is popped
+ * before __free_zspage_lockless().
+ */
+static noinline unsigned long
+__zs_free_many(struct zs_pool *pool, struct zs_handle **handles,
+	       unsigned int nr, struct list_head *zspages)
+{
+	struct zs_free_item items[ZS_FREE_BATCH_MAX];
+	unsigned long nr_freed = 0;
+	unsigned int chunk;
+
+	while (nr) {
+		chunk = min(nr, ZS_FREE_BATCH_MAX);
+		nr_freed += __zs_free(pool, handles, chunk, items, zspages);
+		handles += chunk;
+		nr -= chunk;
+	}
+
+	return nr_freed;
+}
+
+/**
+ * zs_free() - Free one or more allocated objects from a pool.
+ * @pool: pool the objects belong to
+ * @handles: array of @nr handles to free
+ * @nr: number of handles in @handles
+ *
+ * Frees each allocated handle in @handles and resets it to unallocated,
+ * skipping any unallocated handles.  When @nr > 1, groups handles by size
+ * class to free each group under a single class->lock acquisition.  Defers
+ * returning freed zspages to the page allocator and batches the
+ * @pool->pages_allocated update until after releasing class locks.
+ *
+ * The caller must guarantee that all handles belong to @pool, that no
+ * concurrent zs_free() or zs_rebind_handle() operates on any handle in
+ * @handles, and that @handles contains no duplicate allocated handles.
+ */
+void zs_free(struct zs_pool *pool, struct zs_handle **handles, unsigned int nr)
+{
+	LIST_HEAD(zspages);
+	unsigned long nr_freed = 0;
+	struct zspage *zspage, *tmp;
+	struct zs_free_item item;
+
+	/* Avoid the stack batch buffer (and sorting) for nr == 1. */
+	if (nr == 1)
+		nr_freed = __zs_free(pool, handles, 1, &item, &zspages);
+	else if (nr)
+		nr_freed = __zs_free_many(pool, handles, nr, &zspages);
+
+	list_for_each_entry_safe(zspage, tmp, &zspages, list)
+		__free_zspage_lockless(zspage);
+	if (nr_freed)
+		atomic_long_sub(nr_freed, &pool->pages_allocated);
 }
 EXPORT_SYMBOL_GPL(zs_free);
 

@@ -960,6 +960,7 @@ static void zram_account_writeback_submit(struct zram *zram)
 static int zram_writeback_complete(struct zram *zram, struct zram_wb_req *req)
 {
 	unsigned long index = req->pps->index;
+	struct zs_handle *handle;
 	int err;
 
 	err = blk_status_to_errno(req->bio.bi_status);
@@ -992,7 +993,8 @@ static int zram_writeback_complete(struct zram *zram, struct zram_wb_req *req)
 		zram_stat_sub(zram, ZRAM_STAT_HUGE_PAGES, 1);
 	zram_stat_sub(zram, ZRAM_STAT_COMPR_DATA_SIZE,
 		      get_slot_size(zram, index));
-	zs_free(zram->mem_pool, &zram->table[index].handle);
+	handle = &zram->table[index].handle;
+	zs_free(zram->mem_pool, &handle, 1);
 	zram->table[index].blk_idx = req->blk_idx;
 	set_slot_flag(zram, index, ZRAM_WB);
 
@@ -2131,7 +2133,7 @@ static void slot_free(struct zram *zram, unsigned long index)
 	if (!zs_handle_is_allocated(handle))
 		return;
 
-	zs_free(zram->mem_pool, handle);
+	zs_free(zram->mem_pool, &handle, 1);
 
 	zram_stat_sub(zram, ZRAM_STAT_COMPR_DATA_SIZE,
 		      get_slot_size(zram, index));
