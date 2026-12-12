@@ -4240,7 +4240,8 @@ static void free_mem_cgroup_per_node_info(struct mem_cgroup_per_node *pn)
 	kfree(pn);
 }
 
-static bool alloc_mem_cgroup_per_node_info(struct mem_cgroup *memcg, int node)
+static bool alloc_mem_cgroup_per_node_info(struct mem_cgroup *memcg, int node,
+					   bool root)
 {
 	struct mem_cgroup_per_node *pn;
 
@@ -4262,6 +4263,9 @@ static bool alloc_mem_cgroup_per_node_info(struct mem_cgroup *memcg, int node)
 	INIT_LIST_HEAD(&pn->objcg_list);
 
 	lruvec_init(&pn->lruvec);
+	/* Any task allocating a shrinker installs root's units: no charge. */
+	xa_init_flags(&pn->shrinker_units, root ? XA_FLAGS_LOCK_IRQ :
+		      XA_FLAGS_LOCK_IRQ | XA_FLAGS_ACCOUNT);
 	pn->memcg = memcg;
 
 	memcg->nodeinfo[node] = pn;
@@ -4339,7 +4343,7 @@ static struct mem_cgroup *mem_cgroup_alloc(struct mem_cgroup *parent)
 	}
 
 	for_each_node(node)
-		if (!alloc_mem_cgroup_per_node_info(memcg, node))
+		if (!alloc_mem_cgroup_per_node_info(memcg, node, !parent))
 			goto fail;
 
 	if (memcg_wb_domain_init(memcg, GFP_KERNEL))
@@ -4432,11 +4436,6 @@ static int mem_cgroup_css_online(struct cgroup_subsys_state *css)
 	if (!mem_cgroup_kmem_disabled() && likely(!mem_cgroup_is_root(memcg)))
 		static_branch_enable(&memcg_kmem_online_key);
 
-	/*
-	 * A memcg must be visible for expand_shrinker_info()
-	 * by the time the maps are allocated. So, we allocate maps
-	 * here, when mem_cgroup_iter() can't skip it.
-	 */
 	if (alloc_shrinker_info(memcg))
 		goto reparent_lrus;
 
@@ -5974,7 +5973,7 @@ static void __init memcg_struct_check(void)
 	CACHELINE_ASSERT_GROUP_MEMBER(struct mem_cgroup_per_node,
 				      memcg_pn_read_mostly, lruvec_stats);
 	CACHELINE_ASSERT_GROUP_MEMBER(struct mem_cgroup_per_node,
-				      memcg_pn_read_mostly, shrinker_info);
+				      memcg_pn_read_mostly, shrinker_units);
 	CACHELINE_ASSERT_GROUP_MEMBER(struct mem_cgroup_per_node,
 				      memcg_pn_read_mostly, objcg);
 
