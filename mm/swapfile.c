@@ -1385,8 +1385,8 @@ static void swap_range_alloc(struct swap_info_struct *si,
 static void swap_range_free(struct swap_info_struct *si, unsigned long offset,
 			    unsigned int nr_entries)
 {
-	unsigned long end = offset + nr_entries - 1;
-	void (*swap_slot_free_notify)(struct block_device *, unsigned long);
+	void (*swap_slot_free_notify)(struct block_device *, unsigned long,
+				      unsigned int);
 
 	zswap_invalidate(si->type, offset, nr_entries);
 
@@ -1395,12 +1395,9 @@ static void swap_range_free(struct swap_info_struct *si, unsigned long offset,
 			si->bdev->bd_disk->fops->swap_slot_free_notify;
 	else
 		swap_slot_free_notify = NULL;
-	while (offset <= end) {
-		arch_swap_invalidate_page(si->type, offset);
-		if (swap_slot_free_notify)
-			swap_slot_free_notify(si->bdev, offset);
-		offset++;
-	}
+	if (swap_slot_free_notify)
+		swap_slot_free_notify(si->bdev, offset, nr_entries);
+	arch_swap_invalidate_range(si->type, offset, nr_entries);
 
 	/*
 	 * Make sure that try_to_unuse() observes si->inuse_pages reaching 0
