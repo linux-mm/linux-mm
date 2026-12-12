@@ -203,10 +203,41 @@ nodemask_t node_states[NR_NODE_STATES] __read_mostly = {
 	[N_HIGH_MEMORY] = { { [0] = 1UL } },
 #endif
 	[N_MEMORY] = { { [0] = 1UL } },
+	[N_MEMORY_COMMON] = { { [0] = 1UL } },
+	[N_MEMORY_COMPACTION] = { { [0] = 1UL } },
+	[N_MEMORY_RECLAIM] = { { [0] = 1UL } },
+	[N_MEMORY_MEMPOLICY] = { { [0] = 1UL } },
 	[N_CPU] = { { [0] = 1UL } },
 #endif	/* NUMA */
 };
 EXPORT_SYMBOL(node_states);
+
+void __meminit node_set_memory_state(int nid, unsigned long features)
+{
+	WARN_ON_ONCE(!node_memory_features_valid(features));
+
+	node_set_state(nid, N_MEMORY);
+	if (features & NODE_MEMORY_FEAT_COMMON)
+		node_set_state(nid, N_MEMORY_COMMON);
+	else
+		node_set_state(nid, N_MEMORY_PRIVATE);
+	if (features & NODE_MEMORY_FEAT_COMPACTION)
+		node_set_state(nid, N_MEMORY_COMPACTION);
+	if (features & NODE_MEMORY_FEAT_RECLAIM)
+		node_set_state(nid, N_MEMORY_RECLAIM);
+	if (features & NODE_MEMORY_FEAT_MEMPOLICY)
+		node_set_state(nid, N_MEMORY_MEMPOLICY);
+}
+
+void __meminit node_clear_memory_state(int nid)
+{
+	node_clear_state(nid, N_MEMORY_MEMPOLICY);
+	node_clear_state(nid, N_MEMORY_RECLAIM);
+	node_clear_state(nid, N_MEMORY_COMPACTION);
+	node_clear_state(nid, N_MEMORY_PRIVATE);
+	node_clear_state(nid, N_MEMORY_COMMON);
+	node_clear_state(nid, N_MEMORY);
+}
 
 gfp_t gfp_allowed_mask __read_mostly = GFP_BOOT_MASK;
 
@@ -2945,7 +2976,7 @@ static bool free_frozen_page_commit(struct zone *zone,
 		 * kswapd work again by resetting kswapd_failures.
 		 */
 		if (kswapd_test_hopeless(pgdat) &&
-		    num_node_state(N_MEMORY) > 1)
+		    num_node_state(N_MEMORY_COMMON) > 1)
 			kswapd_clear_hopeless(pgdat, KSWAPD_CLEAR_HOPELESS_PCP);
 	}
 	return ret;
@@ -4128,6 +4159,10 @@ __alloc_pages_may_oom(gfp_t gfp_mask, unsigned int order,
 	 * failures more gracefully we should just bail out here.
 	 */
 
+	/* Exhausting a private pool is not a system OOM. */
+	if (unlikely(ac->alloc_flags & ALLOC_ZONELIST_PRIVATE))
+		goto out;
+
 	/* Exhausted what can be done so it's blame time */
 	if (out_of_memory(&oc) ||
 	    WARN_ON_ONCE_GFP(gfp_mask & __GFP_NOFAIL, gfp_mask)) {
@@ -4721,9 +4756,23 @@ out:
 	return ret;
 }
 
-static inline bool
-check_retry_cpuset(int cpuset_mems_cookie, struct alloc_context *ac)
+/*
+ * Whether the slowpath must drop its placement constraints to make progress.
+ * For a private zonelist or a nodemask that includes a private node, check
+ * for a zone that the nodemask and cpuset both allow.
+ */
+static bool alloc_constraints_unreachable(gfp_t gfp,
+					  const struct alloc_context *ac)
 {
+	bool private_zlist, private_node;
+	struct zoneref *z;
+	struct zone *zone;
+
+	private_zlist = ac->alloc_flags & ALLOC_ZONELIST_PRIVATE;
+	private_node = ac->nodemask &&
+		       nodes_intersects(*ac->nodemask,
+					node_states[N_MEMORY_PRIVATE]);
+
 	/*
 	 * It's possible that cpuset's mems_allowed and the nodemask from
 	 * mempolicy don't intersect. This should be normally dealt with by
@@ -4735,23 +4784,54 @@ check_retry_cpuset(int cpuset_mems_cookie, struct alloc_context *ac)
 	 * when it does not intersect with the cpuset restrictions) or the
 	 * caller can deal with a violated nodemask.
 	 */
-	if (cpusets_enabled() && ac->nodemask &&
-			!cpuset_nodemask_valid_mems_allowed(ac->nodemask)) {
-		ac->nodemask = NULL;
-		return true;
+	if (!private_zlist && !private_node)
+		return cpusets_enabled() && ac->nodemask &&
+		       !cpuset_nodemask_valid_mems_allowed(ac->nodemask);
+
+	/* A strict local private request keeps its allocation domain. */
+	if (private_zlist && (gfp & __GFP_THISNODE))
+		return false;
+
+	/*
+	 * Any zone type counts: neither a GFP zone restriction nor an
+	 * exhausted node makes a reachable node ineligible.
+	 */
+	for_each_zone_zonelist_nodemask(zone, z, ac->zonelist, MAX_NR_ZONES - 1,
+					ac->nodemask) {
+		if (!cpusets_enabled() ||
+		    node_isset(zone_to_nid(zone), cpuset_current_mems_allowed))
+			return false;
 	}
+	return true;
+}
+
+static bool check_retry_cpuset_zonelist(gfp_t gfp, struct alloc_context *ac,
+					unsigned int cpuset_mems_cookie,
+					unsigned int zonelist_iter_cookie)
+{
+	bool unreachable = alloc_constraints_unreachable(gfp, ac);
 
 	/*
 	 * When updating a task's mems_allowed or mempolicy nodemask, it is
 	 * possible to race with parallel threads in such a way that our
 	 * allocation can fail while the mask is being updated. If we are about
 	 * to fail, check if the cpuset changed during allocation and if so,
-	 * retry.
+	 * retry. A zonelist rebuild is handled the same way. Use the cookies
+	 * from the start of the attempt, so that a change racing with the
+	 * reachability check above also retries with the constraints intact.
 	 */
-	if (read_mems_allowed_retry(cpuset_mems_cookie))
+	if (read_mems_allowed_retry(cpuset_mems_cookie) ||
+	    check_retry_zonelist(zonelist_iter_cookie))
 		return true;
+	if (!unreachable)
+		return false;
 
-	return false;
+	ac->nodemask = NULL;
+	if (ac->alloc_flags & ALLOC_ZONELIST_PRIVATE) {
+		ac->alloc_flags &= ~ALLOC_ZONELIST_PRIVATE;
+		ac->zonelist = node_zonelist(ac->preferred_nid, gfp);
+	}
+	return true;
 }
 
 static void check_alloc_stall_warn(gfp_t gfp_mask, const nodemask_t *nodemask,
@@ -5032,8 +5112,8 @@ retry:
 	 * infinite retries. No "goto retry;" can be placed above this check
 	 * unless it can execute just once.
 	 */
-	if (check_retry_cpuset(cpuset_mems_cookie, ac) ||
-	    check_retry_zonelist(zonelist_iter_cookie))
+	if (check_retry_cpuset_zonelist(gfp_mask, ac, cpuset_mems_cookie,
+					zonelist_iter_cookie))
 		goto restart;
 
 	if (should_reclaim_retry(gfp_mask, order, ac, alloc_flags,
@@ -5067,8 +5147,8 @@ retry:
 	 * Deal with possible cpuset update races or zonelist updates to avoid
 	 * a unnecessary OOM kill.
 	 */
-	if (check_retry_cpuset(cpuset_mems_cookie, ac) ||
-	    check_retry_zonelist(zonelist_iter_cookie))
+	if (check_retry_cpuset_zonelist(gfp_mask, ac, cpuset_mems_cookie,
+					zonelist_iter_cookie))
 		goto restart;
 
 	/* Reclaim has failed us, start killing things */
@@ -5093,8 +5173,8 @@ nopage:
 	 * Deal with possible cpuset update races or zonelist updates to avoid
 	 * a unnecessary OOM kill.
 	 */
-	if (check_retry_cpuset(cpuset_mems_cookie, ac) ||
-	    check_retry_zonelist(zonelist_iter_cookie))
+	if (check_retry_cpuset_zonelist(gfp_mask, ac, cpuset_mems_cookie,
+					zonelist_iter_cookie))
 		goto restart;
 
 	/*
@@ -5129,6 +5209,9 @@ nopage:
 fail:
 	warn_alloc(gfp_mask, ac->nodemask,
 			"page allocation failure: order:%u", order);
+	/* Larger fault allocations can fall back to order 0. */
+	if (!order && (ac->alloc_flags & ALLOC_ZONELIST_PRIVATE))
+		set_private_alloc_failed(true);
 got_pg:
 	/* A rebuild during the walk may have handed out an ineligible zone. */
 	if (page && check_retry_zonelist(zonelist_iter_cookie)) {
@@ -5145,7 +5228,8 @@ static inline bool prepare_alloc_pages(gfp_t gfp_mask, unsigned int order,
 		unsigned int *alloc_flags)
 {
 	ac->highest_zoneidx = gfp_zone(gfp_mask);
-	ac->zonelist = node_zonelist(preferred_nid, gfp_mask);
+	ac->preferred_nid = preferred_nid;
+	ac->zonelist = select_zonelist(preferred_nid, gfp_mask, *alloc_flags);
 	ac->nodemask = nodemask;
 	ac->migratetype = gfp_migratetype(gfp_mask);
 
@@ -5458,7 +5542,8 @@ struct page *__alloc_frozen_pages_noprof(gfp_t gfp, unsigned int order,
 	unsigned int zonelist_iter_cookie;
 
 	/* Other flags could be supported later if needed. */
-	if (WARN_ON(alloc_flags & ~(ALLOC_NOLOCK | ALLOC_NO_CODETAG)))
+	if (WARN_ON(alloc_flags & ~(ALLOC_NOLOCK | ALLOC_NO_CODETAG |
+				    ALLOC_ZONELIST_PRIVATE)))
 		return NULL;
 
 	if (!alloc_order_allowed(gfp, order, alloc_flags))
@@ -5475,6 +5560,18 @@ struct page *__alloc_frozen_pages_noprof(gfp_t gfp, unsigned int order,
 		fastpath_alloc_flags |= ALLOC_WMARK_LOW;
 	}
 
+	/*
+	 * A private request allocates from the private zonelist of its
+	 * preferred node, and its nodemask names only that node. Emergency
+	 * reserves serve consumers that cannot reach private memory, so it
+	 * gets none.
+	 */
+	if (unlikely(alloc_flags & ALLOC_ZONELIST_PRIVATE)) {
+		VM_WARN_ON_ONCE(!nodemask || nodes_weight(*nodemask) != 1 ||
+				!node_isset(preferred_nid, *nodemask));
+		gfp |= __GFP_NOMEMALLOC;
+	}
+
 	gfp &= gfp_allowed_mask;
 	/*
 	 * Apply scoped allocation constraints. This is mainly about GFP_NOFS
@@ -5484,6 +5581,7 @@ struct page *__alloc_frozen_pages_noprof(gfp_t gfp, unsigned int order,
 	 * movable zones are not used during allocation.
 	 */
 	gfp = current_gfp_context(gfp);
+
 	alloc_gfp = gfp;
 	zonelist_iter_cookie = zonelist_iter_sample();
 	if (!prepare_alloc_pages(gfp, order, preferred_nid, nodemask, &ac,
@@ -5559,12 +5657,20 @@ struct page *alloc_pages_node_noprof(int nid, gfp_t gfp_mask, unsigned int order
 }
 EXPORT_SYMBOL(alloc_pages_node_noprof);
 
-struct folio *__folio_alloc_noprof(gfp_t gfp, unsigned int order, int preferred_nid,
-		nodemask_t *nodemask)
+struct folio *__folio_alloc_flags_noprof(gfp_t gfp, unsigned int order,
+		int preferred_nid, nodemask_t *nodemask,
+		unsigned int alloc_flags)
 {
 	struct page *page = __alloc_pages_noprof(gfp | __GFP_COMP, order,
-					preferred_nid, nodemask, ALLOC_DEFAULT);
+					preferred_nid, nodemask, alloc_flags);
 	return page_rmappable_folio(page);
+}
+
+struct folio *__folio_alloc_noprof(gfp_t gfp, unsigned int order,
+		int preferred_nid, nodemask_t *nodemask)
+{
+	return __folio_alloc_flags_noprof(gfp, order, preferred_nid, nodemask,
+					 ALLOC_DEFAULT);
 }
 EXPORT_SYMBOL(__folio_alloc_noprof);
 
@@ -5828,10 +5934,8 @@ static int build_zonerefs_node(pg_data_t *pgdat, struct zoneref *zonerefs)
 	do {
 		zone_type--;
 		zone = pgdat->node_zones + zone_type;
-		if (populated_zone(zone)) {
+		if (populated_zone(zone))
 			zoneref_set_zone(zone, &zonerefs[nr_zones++]);
-			check_highest_zone(zone_type);
-		}
 	} while (zone_type);
 
 	return nr_zones;
@@ -5934,17 +6038,14 @@ int find_next_best_node_in(int node, nodemask_t *used_node_mask,
 }
 
 
-/*
- * Build __GFP_THISNODE zonelists
- */
-static void build_thisnode_zonelists(pg_data_t *pgdat)
+/* Build a local-only zonelist when this node is eligible. */
+static void build_local_zonelist(pg_data_t *pgdat, int zlidx, bool eligible)
 {
-	struct zoneref *zonerefs;
-	int nr_zones;
+	struct zoneref *zonerefs =
+		pgdat->node_zonelists[zlidx]._zonerefs;
 
-	zonerefs = pgdat->node_zonelists[ZONELIST_NOFALLBACK]._zonerefs;
-	nr_zones = build_zonerefs_node(pgdat, zonerefs);
-	zonerefs += nr_zones;
+	if (eligible)
+		zonerefs += build_zonerefs_node(pgdat, zonerefs);
 	zonerefs->zone = NULL;
 	zonerefs->zone_idx = 0;
 }
@@ -5961,9 +6062,11 @@ static void build_node_zonelist(pg_data_t *pgdat, const nodemask_t *candidates,
 	nodemask_t used_mask = NODE_MASK_NONE;
 	int local_node = pgdat->node_id;
 	int prev_node = local_node;
+	bool fallback = zlidx == ZONELIST_FALLBACK;
 	int node;
 
-	pr_info("Fallback order for Node %d: ", local_node);
+	if (fallback)
+		pr_info("Fallback order for Node %d: ", local_node);
 
 	while ((node = find_next_best_node_in(local_node, &used_mask,
 					      candidates)) >= 0) {
@@ -5972,24 +6075,64 @@ static void build_node_zonelist(pg_data_t *pgdat, const nodemask_t *candidates,
 		 * So adding penalty to the first node in same
 		 * distance group to make it round-robin.
 		 */
-		if (node_distance(local_node, node) !=
+		if (fallback && node_distance(local_node, node) !=
 		    node_distance(local_node, prev_node))
 			node_load[node] += 1;
 
 		zonerefs += build_zonerefs_node(NODE_DATA(node), zonerefs);
-		pr_cont("%d ", node);
+		if (fallback)
+			pr_cont("%d ", node);
 		prev_node = node;
 	}
 
 	zonerefs->zone = NULL;
 	zonerefs->zone_idx = 0;
-	pr_cont("\n");
+	if (fallback)
+		pr_cont("\n");
+}
+
+static void update_policy_zone(pg_data_t *pgdat)
+{
+	enum zone_type type;
+
+	for (type = 0; type < MAX_NR_ZONES; type++) {
+		if (populated_zone(&pgdat->node_zones[type]))
+			check_highest_zone(type);
+	}
+}
+
+static void build_reclaim_zonelist(pg_data_t *pgdat)
+{
+	struct zonelist *lists = pgdat->node_zonelists;
+
+	/*
+	 * Preserve the exact fallback order when the candidates match: a second
+	 * build reads the node_load penalties the fallback build just added.
+	 */
+	if (nodes_equal(node_states[N_MEMORY_RECLAIM],
+			node_states[N_MEMORY_COMMON])) {
+		lists[ZONELIST_RECLAIM] = lists[ZONELIST_FALLBACK];
+		return;
+	}
+
+	build_node_zonelist(pgdat, &node_states[N_MEMORY_RECLAIM],
+			    ZONELIST_RECLAIM);
 }
 
 static void build_zonelists(pg_data_t *pgdat)
 {
-	build_node_zonelist(pgdat, &node_states[N_MEMORY], ZONELIST_FALLBACK);
-	build_thisnode_zonelists(pgdat);
+	int nid = pgdat->node_id;
+
+	build_node_zonelist(pgdat, &node_states[N_MEMORY_COMMON],
+			    ZONELIST_FALLBACK);
+	build_local_zonelist(pgdat, ZONELIST_NOFALLBACK,
+			     node_state(nid, N_MEMORY_COMMON));
+	build_local_zonelist(pgdat, ZONELIST_PRIVATE,
+			     node_state(nid, N_MEMORY_PRIVATE));
+	build_reclaim_zonelist(pgdat);
+
+	if (node_state(nid, N_MEMORY_COMMON))
+		update_policy_zone(pgdat);
 }
 
 #ifdef CONFIG_HAVE_MEMORYLESS_NODES
@@ -6493,7 +6636,8 @@ static void setup_per_zone_lowmem_reserve(void);
 void adjust_managed_page_count(struct page *page, long count)
 {
 	atomic_long_add(count, &page_zone(page)->managed_pages);
-	totalram_pages_add(count);
+	if (!node_memory_is_private(page_to_nid(page)))
+		totalram_pages_add(count);
 	setup_per_zone_lowmem_reserve();
 }
 EXPORT_SYMBOL(adjust_managed_page_count);
@@ -6589,6 +6733,8 @@ static void calculate_totalreserve_pages(void)
 	enum zone_type i, j;
 
 	for_each_online_pgdat(pgdat) {
+		/* Only common memory holds the system reserve. */
+		bool common = node_state(pgdat->node_id, N_MEMORY_COMMON);
 
 		pgdat->totalreserve_pages = 0;
 
@@ -6619,7 +6765,8 @@ static void calculate_totalreserve_pages(void)
 
 			pgdat->totalreserve_pages += max;
 
-			reserve_pages += max;
+			if (common)
+				reserve_pages += max;
 		}
 	}
 	totalreserve_pages = reserve_pages;
@@ -6684,9 +6831,13 @@ static void __setup_per_zone_wmarks(void)
 	struct zone *zone;
 	unsigned long flags;
 
-	/* Calculate total number of !ZONE_HIGHMEM and !ZONE_MOVABLE pages */
+	/*
+	 * Calculate total number of !ZONE_HIGHMEM and !ZONE_MOVABLE pages.
+	 * Distribute the global pages_min budget only over common memory.
+	 */
 	for_each_zone(zone) {
-		if (!is_highmem(zone) && zone_idx(zone) != ZONE_MOVABLE)
+		if (!is_highmem(zone) && zone_idx(zone) != ZONE_MOVABLE &&
+		    node_state(zone_to_nid(zone), N_MEMORY_COMMON))
 			lowmem_pages += zone_managed_pages(zone);
 	}
 
@@ -6694,9 +6845,26 @@ static void __setup_per_zone_wmarks(void)
 		u64 tmp;
 
 		spin_lock_irqsave(&zone->lock, flags);
+		/* Nodes that reclaim does not serve carry no watermarks. */
+		if (!node_state(zone_to_nid(zone), N_MEMORY_RECLAIM)) {
+			zone->_watermark[WMARK_MIN] = 0;
+			zone->_watermark[WMARK_LOW] = 0;
+			zone->_watermark[WMARK_HIGH] = 0;
+			zone->_watermark[WMARK_PROMO] = 0;
+			zone->watermark_boost = 0;
+			spin_unlock_irqrestore(&zone->lock, flags);
+			continue;
+		}
 		tmp = (u64)pages_min * zone_managed_pages(zone);
 		tmp = div64_ul(tmp, lowmem_pages);
-		if (is_highmem(zone) || zone_idx(zone) == ZONE_MOVABLE) {
+		if (!node_state(zone_to_nid(zone), N_MEMORY_COMMON)) {
+			/*
+			 * Private memory holds no emergency reserve: only
+			 * private requests reach it, and they are denied
+			 * reserves. LOW and HIGH remain as kswapd thresholds.
+			 */
+			zone->_watermark[WMARK_MIN] = 0;
+		} else if (is_highmem(zone) || zone_idx(zone) == ZONE_MOVABLE) {
 			/*
 			 * __GFP_HIGH and PF_MEMALLOC allocations usually don't
 			 * need highmem and movable zones pages, so cap pages_min
@@ -7341,7 +7509,8 @@ static void __free_contig_frozen_range(unsigned long pfn, unsigned long nr_pages
  * free_frozen_pages() also could be used to free compound frozen pages
  * directly.
  *
- * Return: zero on success or negative error code.
+ * Return: zero on success or negative error code
+ *         -EPERM if the range is on a private memory node.
  */
 int alloc_contig_frozen_range_noprof(unsigned long start, unsigned long end,
 		acr_flags_t alloc_flags, gfp_t gfp_mask)
@@ -7371,6 +7540,9 @@ int alloc_contig_frozen_range_noprof(unsigned long start, unsigned long end,
 	 */
 	if (WARN_ON_ONCE((gfp_mask & __GFP_COMP) && order > MAX_FOLIO_ORDER))
 		return -EINVAL;
+
+	if (node_state(zone_to_nid(cc.zone), N_MEMORY_PRIVATE))
+		return -EPERM;
 
 	gfp_mask = current_gfp_context(gfp_mask);
 	if (__alloc_contig_verify_gfp_mask(gfp_mask, (gfp_t *)&cc.gfp_mask))

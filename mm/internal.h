@@ -63,6 +63,60 @@ void folio_deactivate(struct folio *folio);
 void folio_mark_lazyfree(struct folio *folio);
 bool madvise_free_try_prepare_folio(struct folio *folio, int nr_mappings);
 
+void node_set_memory_state(int nid, unsigned long features);
+void node_clear_memory_state(int nid);
+
+#ifdef CONFIG_NUMA
+static inline bool private_alloc_failed(void)
+{
+	return current->private_alloc_failed;
+}
+
+static inline void set_private_alloc_failed(bool failed)
+{
+	if (in_task())
+		current->private_alloc_failed = failed;
+}
+#else
+static inline bool private_alloc_failed(void)
+{
+	return false;
+}
+
+static inline void set_private_alloc_failed(bool failed)
+{
+}
+#endif
+
+/*
+ * Common memory is available to generic MM services. ZONE_DEVICE folios do
+ * not qualify even when their NUMA node is common.
+ */
+static inline bool folio_is_common_memory(struct folio *folio)
+{
+	return !folio_is_zone_device(folio) &&
+	       node_state(folio_nid(folio), N_MEMORY_COMMON);
+}
+
+static inline bool page_is_common_memory(struct page *page)
+{
+	return folio_is_common_memory(page_folio(page));
+}
+
+/* May reclaim act on this folio's memory? */
+static inline bool folio_allows_reclaim(struct folio *folio)
+{
+	return !folio_is_zone_device(folio) &&
+	       node_state(folio_nid(folio), N_MEMORY_RECLAIM);
+}
+
+/* May userspace NUMA operations act on this folio's memory? */
+static inline bool folio_allows_mempolicy(struct folio *folio)
+{
+	return !folio_is_zone_device(folio) &&
+	       node_state(folio_nid(folio), N_MEMORY_MEMPOLICY);
+}
+
 /* mm/vmscan.c */
 unsigned long zone_reclaimable_pages(struct zone *zone);
 unsigned long try_to_free_pages(struct zonelist *zonelist, int order,
@@ -1251,6 +1305,7 @@ struct migration_target_control {
 	int nid;		/* preferred node id */
 	nodemask_t *nmask;
 	gfp_t gfp_mask;
+	unsigned int alloc_flags;	/* ALLOC_ZONELIST_PRIVATE or 0 */
 	enum migrate_reason reason;
 };
 

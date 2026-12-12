@@ -1462,13 +1462,20 @@ enum {
 	ZONELIST_FALLBACK,	/* zonelist with fallback */
 #ifdef CONFIG_NUMA
 	/*
-	 * The NUMA zonelists are doubled because we need zonelists that
-	 * restrict the allocations to a single node for __GFP_THISNODE.
+	 * NUMA nodes also have local-only zonelists that restrict allocations
+	 * to a single node, for __GFP_THISNODE and for private-node access.
 	 */
 	ZONELIST_NOFALLBACK,	/* zonelist without fallback (__GFP_THISNODE) */
+	ZONELIST_PRIVATE,	/* local private-node access, no fallback */
+	ZONELIST_RECLAIM,	/* all reclaim-capable nodes */
 #endif
 	MAX_ZONELISTS
 };
+
+#ifndef CONFIG_NUMA
+/* Without NUMA, the fallback zonelist covers all reclaim-capable memory. */
+#define ZONELIST_RECLAIM	ZONELIST_FALLBACK
+#endif
 
 /*
  * This struct contains information about a zone in a zonelist. It is stored
@@ -1672,6 +1679,7 @@ typedef struct pglist_data {
 #ifdef CONFIG_MEMORY_FAILURE
 	struct memory_failure_stats mf_stats;
 #endif
+	unsigned long memory_features;	/* NODE_MEMORY_FEAT_* mask */
 } pg_data_t;
 
 #define node_present_pages(nid)	(NODE_DATA(nid)->node_present_pages)
@@ -1871,6 +1879,17 @@ static inline struct pglist_data *NODE_DATA(int nid)
 #include <asm/mmzone.h>
 
 #endif /* !CONFIG_NUMA */
+
+/*
+ * Whether the System RAM on @nid is private memory. All System RAM on a node
+ * shares the features set before any of it is onlined, so this holds before
+ * the first block publishes N_MEMORY_PRIVATE.
+ */
+static inline bool node_memory_is_private(int nid)
+{
+	return !(READ_ONCE(NODE_DATA(nid)->memory_features) &
+		 NODE_MEMORY_FEAT_COMMON);
+}
 
 extern struct pglist_data *first_online_pgdat(void);
 extern struct pglist_data *next_online_pgdat(struct pglist_data *pgdat);

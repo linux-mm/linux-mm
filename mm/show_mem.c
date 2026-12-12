@@ -31,6 +31,24 @@ static inline void show_node(struct zone *zone)
 		printk("Node %d ", zone_to_nid(zone));
 }
 
+/* File LRU pages on common nodes, whose reclaim frees common memory. */
+static unsigned long common_file_pages(void)
+{
+	unsigned long nr = 0;
+	int nid;
+
+	if (!IS_ENABLED(CONFIG_NUMA))
+		return global_node_page_state(NR_ACTIVE_FILE) +
+		       global_node_page_state(NR_INACTIVE_FILE);
+
+	for_each_online_node(nid) {
+		if (!node_memory_is_private(nid))
+			nr += node_page_state(NODE_DATA(nid), NR_ACTIVE_FILE) +
+			      node_page_state(NODE_DATA(nid), NR_INACTIVE_FILE);
+	}
+	return nr;
+}
+
 long si_mem_available(void)
 {
 	long available;
@@ -39,22 +57,24 @@ long si_mem_available(void)
 	unsigned long reclaimable;
 	struct zone *zone;
 
-	for_each_zone(zone)
-		wmark_low += low_wmark_pages(zone);
+	/* Only common zones bound the page cache and slab that must stay. */
+	for_each_zone(zone) {
+		if (node_state(zone_to_nid(zone), N_MEMORY_COMMON))
+			wmark_low += low_wmark_pages(zone);
+	}
 
 	/*
 	 * Estimate the amount of memory available for userspace allocations,
 	 * without causing swapping or OOM.
 	 */
-	available = global_zone_page_state(NR_FREE_PAGES) - totalreserve_pages;
+	available = nr_free_pages() - totalreserve_pages;
 
 	/*
 	 * Not all the page cache can be freed, otherwise the system will
 	 * start swapping or thrashing. Assume at least half of the page
 	 * cache, or the low watermark worth of cache, needs to stay.
 	 */
-	pagecache = global_node_page_state(NR_ACTIVE_FILE) +
-		global_node_page_state(NR_INACTIVE_FILE);
+	pagecache = common_file_pages();
 	pagecache -= min(pagecache / 2, wmark_low);
 	available += pagecache;
 
@@ -74,11 +94,27 @@ long si_mem_available(void)
 }
 EXPORT_SYMBOL_GPL(si_mem_available);
 
+/* Free pages of common memory, the memory totalram_pages() counts. */
+unsigned long nr_free_pages(void)
+{
+	unsigned long nr = 0;
+	int nid;
+
+	if (!IS_ENABLED(CONFIG_NUMA))
+		return global_zone_page_state(NR_FREE_PAGES);
+
+	for_each_online_node(nid) {
+		if (!node_memory_is_private(nid))
+			nr += sum_zone_node_page_state(nid, NR_FREE_PAGES);
+	}
+	return nr;
+}
+
 void si_meminfo(struct sysinfo *val)
 {
 	val->totalram = totalram_pages();
 	val->sharedram = global_node_page_state(NR_SHMEM);
-	val->freeram = global_zone_page_state(NR_FREE_PAGES);
+	val->freeram = nr_free_pages();
 	val->bufferram = nr_blockdev_pages();
 	val->totalhigh = totalhigh_pages();
 	val->freehigh = nr_free_highpages();
