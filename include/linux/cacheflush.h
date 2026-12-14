@@ -26,4 +26,18 @@ static inline void flush_icache_pages(struct vm_area_struct *vma,
 
 #define flush_icache_page(vma, page)	flush_icache_pages(vma, page, 1)
 
+#ifndef flush_icache_user_range_checked
+#define flush_icache_user_range_checked(start, end) ({	\
+	flush_icache_user_range((start), (end));		\
+	0;						\
+})
+#endif
+
+#ifndef copy_to_user_page_checked
+#define copy_to_user_page_checked(vma, page, addr, dst, src, len) ({	\
+	copy_to_user_page((vma), (page), (addr), (dst), (src), (len));	\
+	0;								\
+})
+#endif
+
 #endif /* _LINUX_CACHEFLUSH_H */
