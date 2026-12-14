@@ -19,6 +19,7 @@
 #include <linux/wait.h>
 #include <linux/mm.h>
 #include <linux/page_reporting.h>
+#include <linux/cc_platform.h>
 
 /*
  * Balloon device works in 4K page units.  So each page is pointed to by
@@ -205,7 +206,8 @@ static int virtballoon_free_page_report(struct page_reporting_dev_info *pr_dev_i
 	struct virtio_balloon *vb =
 		container_of(pr_dev_info, struct virtio_balloon, pr_dev_info);
 	struct virtqueue *vq = vb->reporting_vq;
-	unsigned int i, err = 0;
+	struct scatterlist *completed;
+	unsigned int i, len, err = 0;
 
 	/* We should always be able to add these buffers to an empty queue. */
 	for (i = 0; i < nents; i++) {
@@ -228,8 +230,6 @@ static int virtballoon_free_page_report(struct page_reporting_dev_info *pr_dev_i
 	}
 
 	if (nents) {
-		unsigned int unused;
-
 		virtqueue_kick(vq);
 
 		/* When host has read buffer, this completes via balloon_ack. */
@@ -237,8 +237,12 @@ static int virtballoon_free_page_report(struct page_reporting_dev_info *pr_dev_i
 		wait_event(vb->acked, ({
 			for (;;) {
 				virtqueue_disable_cb(vq);
-				while (virtqueue_get_buf(vq, &unused))
+				while ((completed = virtqueue_get_buf(vq, &len))) {
 					i++;
+					if (pr_dev_info->host_zeroes_pages &&
+					    len != completed->length)
+						err = -EIO;
+				}
 
 				/* Stop waiting if device used all that we added. */
 				if (i >= nents)
@@ -1074,6 +1078,9 @@ static int virtballoon_probe(struct virtio_device *vdev)
 #if defined(CONFIG_ARM64) && defined(CONFIG_ARM64_64K_PAGES)
 		vb->pr_dev_info.order = 5;
 #endif
+		if (virtio_has_feature(vb->vdev,
+				      VIRTIO_BALLOON_F_DEVICE_INIT_REPORTED))
+			vb->pr_dev_info.host_zeroes_pages = true;
 
 		vb->pr_dev_info.capacity = capacity;
 		err = page_reporting_register(&vb->pr_dev_info);
@@ -1209,6 +1216,11 @@ static int virtballoon_restore(struct virtio_device *vdev)
 
 static int virtballoon_validate(struct virtio_device *vdev)
 {
+	if (cc_platform_has(CC_ATTR_GUEST_MEM_ENCRYPT) ||
+	    (page_poisoning_enabled_static() && !want_init_on_free()))
+		__virtio_clear_bit(vdev,
+				   VIRTIO_BALLOON_F_DEVICE_INIT_REPORTED);
+
 	/*
 	 * Inform the hypervisor that our pages are poisoned or
 	 * initialized. If we cannot do that then we should disable
@@ -1217,8 +1229,12 @@ static int virtballoon_validate(struct virtio_device *vdev)
 	 */
 	if (!want_init_on_free() && !page_poisoning_enabled_static())
 		__virtio_clear_bit(vdev, VIRTIO_BALLOON_F_PAGE_POISON);
-	else if (!virtio_has_feature(vdev, VIRTIO_BALLOON_F_PAGE_POISON))
+	else if (!virtio_has_feature(vdev, VIRTIO_BALLOON_F_PAGE_POISON) &&
+		 !virtio_has_feature(vdev, VIRTIO_BALLOON_F_DEVICE_INIT_REPORTED))
 		__virtio_clear_bit(vdev, VIRTIO_BALLOON_F_REPORTING);
+
+	if (!virtio_has_feature(vdev, VIRTIO_BALLOON_F_REPORTING))
+		__virtio_clear_bit(vdev, VIRTIO_BALLOON_F_DEVICE_INIT_REPORTED);
 
 	/*
 	 * Disable indirect descriptors to avoid memory allocation in
@@ -1236,6 +1252,7 @@ static unsigned int features[] = {
 	VIRTIO_BALLOON_F_FREE_PAGE_HINT,
 	VIRTIO_BALLOON_F_PAGE_POISON,
 	VIRTIO_BALLOON_F_REPORTING,
+	VIRTIO_BALLOON_F_DEVICE_INIT_REPORTED,
 };
 
 static struct virtio_driver virtio_balloon_driver = {
