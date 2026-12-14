@@ -29,6 +29,7 @@
 
 #include "dev.h"
 #include "mp_dmabuf_devmem.h"
+#include "netdev_dma.h"
 #include "netmem_priv.h"
 #include "page_pool_priv.h"
 
@@ -278,14 +279,19 @@ static int page_pool_init(struct page_pool *pool,
 					   pool->slow.queue_idx);
 		pool->mp_priv = rxq->mp_params.mp_priv;
 		pool->mp_ops = rxq->mp_params.mp_ops;
-	}
 
-	if (pool->mp_ops) {
-		if (!pool->dma_map || !pool->dma_sync) {
+		/* Providers on rxq->mp_params need page_pool to map and sync */
+		if (pool->mp_ops && (!pool->dma_map || !pool->dma_sync)) {
 			err = -EOPNOTSUPP;
 			goto free_ptr_ring;
 		}
+	}
 
+	/* A provider bound to the queue wins over premapped chunks */
+	if (!pool->mp_ops)
+		netdev_dma_attach(pool);
+
+	if (pool->mp_ops) {
 		if (WARN_ON(!is_kernel_rodata((unsigned long)pool->mp_ops))) {
 			err = -EFAULT;
 			goto free_ptr_ring;
@@ -608,8 +614,8 @@ static struct page *__page_pool_alloc_page_order(struct page_pool *pool,
 }
 
 /* slow path */
-static noinline netmem_ref __page_pool_alloc_netmems_slow(struct page_pool *pool,
-							  gfp_t gfp)
+noinline netmem_ref __page_pool_alloc_netmems_slow(struct page_pool *pool,
+						   gfp_t gfp)
 {
 	const int bulk = PP_ALLOC_CACHE_REFILL;
 	unsigned int pp_order = pool->p.order;
@@ -771,7 +777,8 @@ static void page_pool_return_netmem(struct page_pool *pool, netmem_ref netmem)
 	put = true;
 	if (static_branch_unlikely(&page_pool_mem_providers) && pool->mp_ops)
 		put = pool->mp_ops->release_netmem(pool, netmem);
-	else
+	/* Also a page a provider hands back: unmap it if page_pool mapped it */
+	if (put)
 		__page_pool_release_netmem_dma(pool, netmem);
 
 	/* This may be the last page returned, releasing the pool, so
@@ -1162,11 +1169,15 @@ static void page_pool_empty_alloc_cache_once(struct page_pool *pool)
 
 static void page_pool_scrub(struct page_pool *pool)
 {
+	bool mp_scrub = pool->mp_ops && pool->mp_ops->scrub;
 	unsigned long id;
 	void *ptr;
 
 	page_pool_empty_alloc_cache_once(pool);
-	if (!pool->destroy_cnt++ && pool->dma_map) {
+	if (pool->destroy_cnt++)
+		goto empty_ring;
+
+	if (pool->dma_map) {
 		if (pool->dma_sync) {
 			/* Disable page_pool_dma_sync_for_device() */
 			pool->dma_sync = false;
@@ -1178,7 +1189,8 @@ static void page_pool_scrub(struct page_pool *pool)
 			 * if there are no outstanding mapped pages.
 			 */
 			if (dma_dev_need_sync(pool->p.dev) &&
-			    !xa_empty(&pool->dma_mapped))
+			    (!xa_empty(&pool->dma_mapped) ||
+			     (mp_scrub && page_pool_inflight(pool, false))))
 				synchronize_net();
 		}
 
@@ -1187,6 +1199,11 @@ static void page_pool_scrub(struct page_pool *pool)
 			__page_pool_unmap_netmem_dma(pool, page_to_netmem((struct page *)ptr));
 	}
 
+	/* Let the provider unmap what it mapped for the device */
+	if (mp_scrub)
+		pool->mp_ops->scrub(pool);
+
+empty_ring:
 	/* No more consumers should exist, but producers could still
 	 * be in-flight.
 	 */
