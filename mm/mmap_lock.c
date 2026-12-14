@@ -580,6 +580,10 @@ void mmdrop_async(struct mm_struct *mm)
 
 static inline bool get_mmap_lock_carefully(struct mm_struct *mm, struct pt_regs *regs)
 {
+	/* A fault in kernel mode sleeps on mmap_lock if the trylock fails. */
+	if (regs && !user_mode(regs))
+		might_lock_read(&mm->mmap_lock);
+
 	if (likely(mmap_read_trylock(mm)))
 		return true;
 
