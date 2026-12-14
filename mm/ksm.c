@@ -296,6 +296,13 @@ static unsigned int zero_checksum __read_mostly;
 /* Whether to merge empty (zeroed) pages with actual zero pages */
 static bool ksm_use_zero_pages __read_mostly;
 
+/*
+ * When set, ksmd only merges empty (zeroed) anonymous pages with the kernel
+ * zero page and skips the stable/unstable tree entirely for pages that carry
+ * data. This requires ksm_use_zero_pages to be enabled.
+ */
+static bool ksm_only_merge_zero_pages __read_mostly;
+
 /* Skip pages that couldn't be de-duplicated previously */
 /* Default to true at least temporarily, for testing */
 static bool ksm_smart_scan = true;
@@ -1656,6 +1663,23 @@ static int try_to_merge_with_zero_page(struct ksm_rmap_item *rmap_item,
 	return err;
 }
 
+static void direct_merge_with_zero_page(struct mm_struct *mm,
+					 unsigned long addr,
+					 struct page *page)
+{
+	struct vm_area_struct *vma;
+
+	mmap_read_lock(mm);
+	vma = find_mergeable_vma(mm, addr);
+	if (vma) {
+		int err = try_to_merge_one_page(vma, addr, page,
+					    ZERO_PAGE(addr));
+		trace_ksm_merge_one_page(page_to_pfn(ZERO_PAGE(addr)),
+					 NULL, mm, err);
+	}
+	mmap_read_unlock(mm);
+}
+
 /*
  * try_to_merge_with_ksm_page - like try_to_merge_two_pages,
  * but no new kernel page is allocated: kpage must already be a ksm page.
@@ -2745,6 +2769,80 @@ static struct ksm_mm_slot *scan_get_first_mm(void)
 	return mm_slot;
 }
 
+static struct page *ksm_scan_vma_next_page(struct vm_area_struct *vma,
+					   unsigned long addr,
+					   unsigned long *next_addr,
+					   struct folio **out_folio)
+{
+	struct ksm_next_page_arg ksm_next_page_arg;
+	int found;
+
+	found = walk_page_range_vma(vma, addr, vma->vm_end,
+				    &ksm_next_page_ops, &ksm_next_page_arg);
+	if (found > 0) {
+		*out_folio = ksm_next_page_arg.folio;
+		*next_addr = ksm_next_page_arg.addr;
+		return ksm_next_page_arg.page;
+	}
+
+	VM_WARN_ON_ONCE(found < 0);
+	*next_addr = vma->vm_end - PAGE_SIZE;
+	return NULL;
+}
+
+/*
+ * Advance ksm_scan.mm_slot to the next mm in the list, and clean up the
+ * current mm_slot if no VM_MERGEABLE areas were found.
+ *
+ * Called with mmap_read_lock(mm) held, and returns with it released.
+ */
+static void ksm_scan_to_next_mm_slot(struct ksm_mm_slot *mm_slot,
+				struct mm_struct *mm, bool should_remove_mm)
+{
+	struct mm_slot *slot;
+
+	spin_lock(&ksm_mmlist_lock);
+	slot = list_entry(mm_slot->slot.mm_node.next, struct mm_slot, mm_node);
+	ksm_scan.mm_slot = mm_slot_entry(slot, struct ksm_mm_slot, slot);
+	if (should_remove_mm) {
+		/*
+		 * We've completed a full scan of all vmas, holding mmap_lock
+		 * throughout, and found no VM_MERGEABLE: so do the same as
+		 * __ksm_exit does to remove this mm from all our lists now.
+		 * This applies either when cleaning up after __ksm_exit
+		 * (but beware: we can reach here even before __ksm_exit),
+		 * or when all VM_MERGEABLE areas have been unmapped (and
+		 * mmap_lock then protects against race with MADV_MERGEABLE).
+		 */
+		mm_slot_remove(&mm_slot->slot);
+		spin_unlock(&ksm_mmlist_lock);
+
+		mm_slot_free(mm_slot_cache, mm_slot);
+		/*
+		 * Only clear MMF_VM_MERGEABLE. MMF_VM_MERGE_ANY is the
+		 * per-process setting inherited across exec, so it must
+		 * stay set until userspace disables it with
+		 * prctl(PR_SET_MEMORY_MERGE, 0). A later mergeable VMA
+		 * re-registers the mm through ksm_vma_flags().
+		 */
+		mm_flags_clear(MMF_VM_MERGEABLE, mm);
+		mmap_read_unlock(mm);
+		mmdrop(mm);
+	} else {
+		mmap_read_unlock(mm);
+		/*
+		 * mmap_read_unlock(mm) first because after
+		 * spin_unlock(&ksm_mmlist_lock) run, the "mm" may
+		 * already have been freed under us by __ksm_exit()
+		 * because the "mm_slot" is still hashed and
+		 * ksm_scan.mm_slot doesn't point to it anymore.
+		 */
+		spin_unlock(&ksm_mmlist_lock);
+	}
+}
+
+
+
 static struct ksm_rmap_item *scan_get_next_rmap_item(struct page **page)
 {
 	struct mm_struct *mm;
@@ -2804,29 +2902,15 @@ next_mm:
 			ksm_scan.address = vma->vm_end;
 
 		while (ksm_scan.address < vma->vm_end) {
-			struct ksm_next_page_arg ksm_next_page_arg;
-			struct page *tmp_page = NULL;
+			struct page *tmp_page;
 			struct folio *folio;
 
 			if (ksm_test_exit(mm))
 				goto no_vmas;
 
-			int found;
-
-			found = walk_page_range_vma(vma, ksm_scan.address,
-						    vma->vm_end,
-						    &ksm_next_page_ops,
-						    &ksm_next_page_arg);
-
-			if (found > 0) {
-				folio = ksm_next_page_arg.folio;
-				tmp_page = ksm_next_page_arg.page;
-				ksm_scan.address = ksm_next_page_arg.addr;
-			} else {
-				VM_WARN_ON_ONCE(found < 0);
-				ksm_scan.address = vma->vm_end - PAGE_SIZE;
-			}
-
+			tmp_page = ksm_scan_vma_next_page(vma, ksm_scan.address,
+							  &ksm_scan.address,
+							  &folio);
 			if (tmp_page) {
 				flush_anon_page(vma, tmp_page, ksm_scan.address);
 				flush_dcache_page(tmp_page);
@@ -2866,49 +2950,11 @@ no_vmas:
 	 */
 	remove_trailing_rmap_items(ksm_scan.rmap_list);
 
-	spin_lock(&ksm_mmlist_lock);
-	slot = list_entry(mm_slot->slot.mm_node.next,
-			  struct mm_slot, mm_node);
-	ksm_scan.mm_slot = mm_slot_entry(slot, struct ksm_mm_slot, slot);
-	if (ksm_scan.address == 0) {
-		/*
-		 * We've completed a full scan of all vmas, holding mmap_lock
-		 * throughout, and found no VM_MERGEABLE: so do the same as
-		 * __ksm_exit does to remove this mm from all our lists now.
-		 * This applies either when cleaning up after __ksm_exit
-		 * (but beware: we can reach here even before __ksm_exit),
-		 * or when all VM_MERGEABLE areas have been unmapped (and
-		 * mmap_lock then protects against race with MADV_MERGEABLE).
-		 */
-		mm_slot_remove(&mm_slot->slot);
-		spin_unlock(&ksm_mmlist_lock);
-
-		mm_slot_free(mm_slot_cache, mm_slot);
-		/*
-		 * Only clear MMF_VM_MERGEABLE. MMF_VM_MERGE_ANY is the
-		 * per-process setting inherited across exec, so it must
-		 * stay set until userspace disables it with
-		 * prctl(PR_SET_MEMORY_MERGE, 0). A later mergeable VMA
-		 * re-registers the mm through ksm_vma_flags().
-		 */
-		mm_flags_clear(MMF_VM_MERGEABLE, mm);
-		mmap_read_unlock(mm);
-		mmdrop(mm);
-	} else {
-		mmap_read_unlock(mm);
-		/*
-		 * mmap_read_unlock(mm) first because after
-		 * spin_unlock(&ksm_mmlist_lock) run, the "mm" may
-		 * already have been freed under us by __ksm_exit()
-		 * because the "mm_slot" is still hashed and
-		 * ksm_scan.mm_slot doesn't point to it anymore.
-		 */
-		spin_unlock(&ksm_mmlist_lock);
-	}
+	ksm_scan_to_next_mm_slot(mm_slot, mm, ksm_scan.address == 0);
 
 	/* Repeat until we've completed scanning the whole list */
 	mm_slot = ksm_scan.mm_slot;
-	if (mm_slot != &ksm_mm_head)
+	if (!scan_should_start_new_cycle())
 		goto next_mm;
 
 	advisor_stop_scan();
@@ -2918,6 +2964,98 @@ no_vmas:
 	return NULL;
 }
 
+static struct page *scan_get_next_page(struct mm_struct **mm,
+				       unsigned long *addr)
+{
+	struct ksm_mm_slot *mm_slot;
+	struct mm_slot *slot;
+	struct vm_area_struct *vma;
+	struct vma_iterator vmi;
+
+	if (list_empty(&ksm_mm_head.slot.mm_node))
+		return NULL;
+
+	mm_slot = ksm_scan.mm_slot;
+	if (scan_should_start_new_cycle()) {
+		advisor_start_scan();
+		trace_ksm_start_scan(ksm_scan.seqnr, ksm_rmap_items);
+
+		/*
+		 * A number of pages can hang around indefinitely in per-cpu
+		 * LRU cache, raised page count preventing write_protect_page
+		 * from merging them: drain them here as
+		 * scan_get_next_rmap_item() does.
+		 */
+		lru_add_drain_all();
+
+		mm_slot = scan_get_first_mm();
+		if (!mm_slot)
+			return NULL;
+next_mm:
+		ksm_scan.address = 0;
+	}
+
+	slot = &mm_slot->slot;
+	*mm = slot->mm;
+	vma_iter_init(&vmi, *mm, ksm_scan.address);
+
+	mmap_read_lock(*mm);
+	if (ksm_test_exit(*mm))
+		goto no_vmas;
+
+	for_each_vma(vmi, vma) {
+		if (!vma_test(vma, VMA_MERGEABLE_BIT))
+			continue;
+		if (ksm_scan.address < vma->vm_start)
+			ksm_scan.address = vma->vm_start;
+		if (!vma_has_anon_rmap(vma))
+			ksm_scan.address = vma->vm_end;
+
+		while (ksm_scan.address < vma->vm_end) {
+			struct page *tmp_page;
+			struct folio *folio;
+
+			if (ksm_test_exit(*mm))
+				goto no_vmas;
+
+			tmp_page = ksm_scan_vma_next_page(vma, ksm_scan.address,
+							  &ksm_scan.address,
+							  &folio);
+			if (tmp_page) {
+				flush_anon_page(vma, tmp_page, ksm_scan.address);
+				flush_dcache_page(tmp_page);
+
+				*addr = ksm_scan.address;
+				ksm_scan.address += PAGE_SIZE;
+				mmap_read_unlock(*mm);
+				return tmp_page;
+			}
+			ksm_scan.address += PAGE_SIZE;
+			cond_resched();
+		}
+	}
+
+	if (ksm_test_exit(*mm)) {
+no_vmas:
+		ksm_scan.address = 0;
+	}
+
+	ksm_scan_to_next_mm_slot(mm_slot, *mm, ksm_scan.address == 0);
+
+	/* Repeat until we've completed scanning the whole list */
+	mm_slot = ksm_scan.mm_slot;
+	if (!scan_should_start_new_cycle())
+		goto next_mm;
+
+	advisor_stop_scan();
+
+	trace_ksm_stop_scan(ksm_scan.seqnr, ksm_rmap_items);
+	ksm_scan.seqnr++;
+	return NULL;
+}
+
+static bool ksm_scan_zero_mode;
+
 /**
  * ksm_do_scan  - the ksm scanner main worker function.
  * @scan_npages:  number of pages we want to scan before we return.
@@ -2925,15 +3063,32 @@ no_vmas:
 static void ksm_do_scan(unsigned int scan_npages)
 {
 	struct ksm_rmap_item *rmap_item;
+	struct mm_struct *mm;
+	unsigned long addr;
 	struct page *page;
 
 	while (scan_npages-- && likely(!freezing(current))) {
 		cond_resched();
-		rmap_item = scan_get_next_rmap_item(&page);
-		if (!rmap_item)
-			return;
-		cmp_and_merge_page(page, rmap_item);
-		put_page(page);
+
+		/* It's safe to switch scanning-mode only at the start of cycle */
+		if (scan_should_start_new_cycle())
+			ksm_scan_zero_mode = ksm_only_merge_zero_pages;
+
+		if (ksm_scan_zero_mode) {
+			page = scan_get_next_page(&mm, &addr);
+			if (!page)
+				return;
+			if (pages_identical(page, ZERO_PAGE(addr)))
+				direct_merge_with_zero_page(mm, addr, page);
+			put_page(page);
+		} else {
+			rmap_item = scan_get_next_rmap_item(&page);
+			if (!rmap_item)
+				return;
+			cmp_and_merge_page(page, rmap_item);
+			put_page(page);
+		}
+
 		ksm_pages_scanned++;
 	}
 }
@@ -3814,11 +3969,52 @@ static ssize_t use_zero_pages_store(struct kobject *kobj,
 	if (err)
 		return -EINVAL;
 
+	mutex_lock(&ksm_thread_mutex);
+	if (!value && ksm_only_merge_zero_pages) {
+		mutex_unlock(&ksm_thread_mutex);
+		return -EBUSY;
+	}
 	ksm_use_zero_pages = value;
+	mutex_unlock(&ksm_thread_mutex);
 
 	return count;
 }
 KSM_ATTR(use_zero_pages);
+
+static ssize_t only_merge_zero_pages_show(struct kobject *kobj,
+					  struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", ksm_only_merge_zero_pages);
+}
+static ssize_t only_merge_zero_pages_store(struct kobject *kobj,
+					   struct kobj_attribute *attr,
+					   const char *buf, size_t count)
+{
+	int err;
+	bool value;
+
+	err = kstrtobool(buf, &value);
+	if (err)
+		return -EINVAL;
+
+	/*
+	 * Take ksm_thread_mutex so that this check-and-set is serialized
+	 * against use_zero_pages_store(), which reads ksm_only_merge_zero_pages
+	 * under the same lock.
+	 */
+	mutex_lock(&ksm_thread_mutex);
+	if (value && !ksm_use_zero_pages) {
+		mutex_unlock(&ksm_thread_mutex);
+		pr_warn_once("ksm: only_merge_zero_pages can only be enabled "
+			     "when use_zero_pages is 1\n");
+		return -EINVAL;
+	}
+	ksm_only_merge_zero_pages = value;
+	mutex_unlock(&ksm_thread_mutex);
+
+	return count;
+}
+KSM_ATTR(only_merge_zero_pages);
 
 static ssize_t max_page_sharing_show(struct kobject *kobj,
 				     struct kobj_attribute *attr, char *buf)
@@ -4145,6 +4341,7 @@ static struct attribute *ksm_attrs[] = {
 	&stable_node_dups_attr.attr,
 	&stable_node_chains_prune_millisecs_attr.attr,
 	&use_zero_pages_attr.attr,
+	&only_merge_zero_pages_attr.attr,
 	&general_profit_attr.attr,
 	&smart_scan_attr.attr,
 	&advisor_mode_attr.attr,

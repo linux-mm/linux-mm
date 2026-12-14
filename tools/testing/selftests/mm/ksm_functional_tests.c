@@ -85,7 +85,7 @@ static char *__mmap_and_merge_range(char val, unsigned long size, int prot,
 		return err_map;
 	}
 
-	if (ksm_get_self_merging_pages() > 0) {
+	if (ksm_get_self_stat("ksm_merging_pages") > 0) {
 		ksft_print_msg("Still pages merged\n");
 		return err_map;
 	}
@@ -144,7 +144,7 @@ static char *__mmap_and_merge_range(char val, unsigned long size, int prot,
 	 * Check if anything was merged at all. Ignore the zero page that is
 	 * accounted differently (depending on kernel support).
 	 */
-	if (val && !ksm_get_self_merging_pages()) {
+	if (val && !ksm_get_self_stat("ksm_merging_pages")) {
 		ksft_print_msg("No pages got merged\n");
 		goto unmap;
 	}
@@ -204,7 +204,7 @@ static void test_unmerge_zero_pages(void)
 
 	ksft_print_msg("[RUN] %s\n", __func__);
 
-	if (ksm_get_self_zero_pages() < 0) {
+	if (ksm_get_self_stat("ksm_zero_pages") < 0) {
 		ksft_test_result_skip("accessing \"/proc/self/ksm_stat\" failed\n");
 		return;
 	}
@@ -221,7 +221,7 @@ static void test_unmerge_zero_pages(void)
 
 	/* Check if ksm_zero_pages is updated correctly after KSM merging */
 	pages_expected = size / pagesize;
-	if (pages_expected != ksm_get_self_zero_pages()) {
+	if (pages_expected != ksm_get_self_stat("ksm_zero_pages")) {
 		ksft_test_result_fail("'ksm_zero_pages' updated after merging\n");
 		goto unmap;
 	}
@@ -234,7 +234,7 @@ static void test_unmerge_zero_pages(void)
 
 	/* Check if ksm_zero_pages is updated correctly after unmerging */
 	pages_expected /= 2;
-	if (pages_expected != ksm_get_self_zero_pages()) {
+	if (pages_expected != ksm_get_self_stat("ksm_zero_pages")) {
 		ksft_test_result_fail("'ksm_zero_pages' updated after unmerging\n");
 		goto unmap;
 	}
@@ -244,7 +244,7 @@ static void test_unmerge_zero_pages(void)
 		*((unsigned int *)&map[offs]) = offs;
 
 	/* Now we should have no zeropages remaining. */
-	if (ksm_get_self_zero_pages()) {
+	if (ksm_get_self_stat("ksm_zero_pages")) {
 		ksft_test_result_fail("'ksm_zero_pages' updated after write fault\n");
 		goto unmap;
 	}
@@ -683,8 +683,8 @@ static void test_fork_ksm_counters(void)
 	if (zero_map == MAP_FAILED)
 		goto unmap;
 
-	merging_pages = ksm_get_self_merging_pages();
-	zero_pages = ksm_get_self_zero_pages();
+	merging_pages = ksm_get_self_stat("ksm_merging_pages");
+	zero_pages = ksm_get_self_stat("ksm_zero_pages");
 	if (merging_pages < 0 || zero_pages < 0) {
 		ksft_test_result_skip("Reading KSM counters failed\n");
 		goto unmap;
@@ -702,8 +702,8 @@ static void test_fork_ksm_counters(void)
 
 	child_pid = fork();
 	if (!child_pid) {
-		merging_pages = ksm_get_self_merging_pages();
-		zero_pages = ksm_get_self_zero_pages();
+		merging_pages = ksm_get_self_stat("ksm_merging_pages");
+		zero_pages = ksm_get_self_stat("ksm_zero_pages");
 		exit(merging_pages != 0 || zero_pages != 0);
 	} else if (child_pid < 0) {
 		ksft_test_result_fail("fork() failed\n");
@@ -806,7 +806,7 @@ static void test_merge_aged_pairs(void)
 		goto unmap;
 	}
 
-	ksft_test_result(ksm_get_self_merging_pages() == 2 * pairs,
+	ksft_test_result(ksm_get_self_stat("ksm_merging_pages") == 2 * pairs,
 			 "Pages aged by smart scan got merged\n");
 unmap:
 	ksm_stop();
@@ -814,6 +814,80 @@ unmap:
 restore:
 	if (ksm_set_smart_scan(old_smart_scan) < 0)
 		ksft_print_msg("Restoring smart_scan failed\n");
+}
+
+static void test_only_merge_zero_pages(void)
+{
+	const unsigned int size = 2 * MiB;
+	char *map;
+	long zero_pages, merging_pages, rmap_items;
+
+	ksft_print_msg("[RUN] %s\n", __func__);
+
+	if (ksm_get_self_stat("ksm_zero_pages") < 0) {
+		ksft_test_result_skip("accessing \"/proc/self/ksm_stat\" failed\n");
+		return;
+	}
+
+	if (ksm_use_zero_pages() < 0) {
+		ksft_test_result_skip("write \"/sys/kernel/mm/ksm/use_zero_pages\" failed\n");
+		return;
+	}
+	if (write_sysfs("/sys/kernel/mm/ksm/only_merge_zero_pages", 1)) {
+		ksft_test_result_skip("write \"/sys/kernel/mm/ksm/only_merge_zero_pages\" failed\n");
+		return;
+	}
+
+	/* Stabilize accounting by disabling KSM completely. */
+	if (ksm_stop() < 0) {
+		ksft_test_result_fail("Disabling (unmerging) KSM failed\n");
+		goto restore;
+	}
+
+	map = mmap(NULL, size, PROT_READ | PROT_WRITE,
+		   MAP_PRIVATE | MAP_ANON, -1, 0);
+	if (map == MAP_FAILED) {
+		ksft_test_result_fail("mmap() failed\n");
+		goto restore;
+	}
+
+	/* Don't use THP. Ignore if THP are not around on a kernel. */
+	if (madvise(map, size, MADV_NOHUGEPAGE) && errno != EINVAL) {
+		ksft_test_result_fail("MADV_NOHUGEPAGE failed\n");
+		goto unmap;
+	}
+
+	/*
+	 * Fault in all pages, then make the first half non-zero so that only
+	 * the second (zeroed) half is a merge candidate.
+	 */
+	memset(map, 0, size);
+	memset(map, 0xcf, size / 2);
+
+	if (madvise(map, size, MADV_MERGEABLE)) {
+		ksft_test_result_fail("MADV_MERGEABLE failed\n");
+		goto unmap;
+	}
+
+	if (ksm_start() < 0) {
+		ksft_test_result_fail("Running KSM failed\n");
+		goto unmap;
+	}
+
+	zero_pages = ksm_get_self_stat("ksm_zero_pages");
+	merging_pages = ksm_get_self_stat("ksm_merging_pages");
+	rmap_items = ksm_get_self_stat("ksm_rmap_items");
+
+	ksft_test_result(zero_pages == size / 2 / pagesize &&
+			 merging_pages == 0 &&
+			 rmap_items == 0,
+			 "only_merge_zero_pages merges only zero pages\n");
+
+unmap:
+	ksm_stop();
+	munmap(map, size);
+restore:
+	write_sysfs("/sys/kernel/mm/ksm/only_merge_zero_pages", 0);
 }
 
 static void init_global_file_handles(void)
@@ -828,8 +902,8 @@ static void init_global_file_handles(void)
 	pagemap_fd = open("/proc/self/pagemap", O_RDONLY);
 	if (pagemap_fd < 0)
 		ksft_exit_skip("open(\"/proc/self/pagemap\") failed\n");
-	if (ksm_get_self_merging_pages() < 0)
-		ksft_exit_skip("accessing \"/proc/self/ksm_merging_pages\") failed\n");
+	if (ksm_get_self_stat("ksm_merging_pages") < 0)
+		ksft_exit_skip("accessing \"/proc/self/ksm_stat\" failed\n");
 
 	pages_to_scan_fd = open("/sys/kernel/mm/ksm/pages_to_scan", O_RDWR);
 	if (pages_to_scan_fd < 0)
@@ -841,7 +915,7 @@ static void init_global_file_handles(void)
 
 int main(int argc, char **argv)
 {
-	unsigned int tests = 10;
+	unsigned int tests = 11;
 	int err;
 
 	if (argc > 1 && !strcmp(argv[1], FORK_EXEC_CHILD_PRG_NAME)) {
@@ -875,6 +949,7 @@ int main(int argc, char **argv)
 	test_prctl_unmerge();
 	test_fork_ksm_counters();
 	test_merge_aged_pairs();
+	test_only_merge_zero_pages();
 
 	err = ksft_get_fail_cnt();
 	if (err)
