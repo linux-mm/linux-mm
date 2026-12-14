@@ -5777,6 +5777,18 @@ static void unmap_ref_private(struct vm_area_struct *vma, struct folio *folio,
 	i_mmap_unlock_write(mapping);
 }
 
+static void hugetlb_private_invalidate_lock(struct vm_area_struct *vma)
+{
+	if (!(vma->vm_flags & VM_MAYSHARE))
+		filemap_invalidate_lock_shared(vma->vm_file->f_mapping);
+}
+
+static void hugetlb_private_invalidate_unlock(struct vm_area_struct *vma)
+{
+	if (!(vma->vm_flags & VM_MAYSHARE))
+		filemap_invalidate_unlock_shared(vma->vm_file->f_mapping);
+}
+
 /*
  * hugetlb_wp() should be called with page lock of the original hugepage held.
  * Called with hugetlb_fault_mutex_table held and pte_page locked so we
@@ -5882,16 +5894,19 @@ retry_avoidcopy:
 
 			folio_put(old_folio);
 			/*
-			 * Drop hugetlb_fault_mutex and vma_lock before
-			 * unmapping.  unmapping needs to hold vma_lock
-			 * in write mode.  Dropping vma_lock in read mode
-			 * here is OK as COW mappings do not interact with
-			 * PMD sharing.
+			 * Drop hugetlb_fault_mutex, vma_lock and the
+			 * invalidate lock before unmapping.  unmapping needs
+			 * to hold vma_lock in write mode.  Dropping vma_lock
+			 * in read mode here is OK as COW mappings do not
+			 * interact with PMD sharing.
 			 *
-			 * Reacquire both after unmap operation.
+			 * Reacquire all of them after unmap operation. While
+			 * holding them, others only trylock anonymous folios,
+			 * so we can reacquire them with the folio locked.
 			 */
 			idx = vma_hugecache_offset(h, vma, vmf->address);
 			hash = hugetlb_fault_mutex_hash(mapping, idx);
+			hugetlb_private_invalidate_unlock(vma);
 			hugetlb_vma_unlock_read(vma);
 			mutex_unlock(&hugetlb_fault_mutex_table[hash]);
 
@@ -5899,6 +5914,7 @@ retry_avoidcopy:
 
 			mutex_lock(&hugetlb_fault_mutex_table[hash]);
 			hugetlb_vma_lock_read(vma);
+			hugetlb_private_invalidate_lock(vma);
 			spin_lock(vmf->ptl);
 			vmf->pte = hugetlb_walk(vma, vmf->address,
 					huge_page_size(h));
@@ -6028,10 +6044,12 @@ static inline vm_fault_t hugetlb_handle_userfault(struct vm_fault *vmf,
 	u32 hash;
 
 	/*
-	 * vma_lock and hugetlb_fault_mutex must be dropped before handling
-	 * userfault. Also mmap_lock could be dropped due to handling
-	 * userfault, any vma operation should be careful from here.
+	 * vma_lock, hugetlb_fault_mutex and, in private mappings, the
+	 * invalidate lock must be dropped before handling userfault. Also
+	 * mmap_lock could be dropped due to handling userfault, any vma
+	 * operation should be careful from here.
 	 */
+	hugetlb_private_invalidate_unlock(vmf->vma);
 	hugetlb_vma_unlock_read(vmf->vma);
 	hash = hugetlb_fault_mutex_hash(mapping, vmf->pgoff);
 	mutex_unlock(&hugetlb_fault_mutex_table[hash]);
@@ -6271,6 +6289,7 @@ static vm_fault_t hugetlb_no_page(struct address_space *mapping,
 	 */
 	spin_unlock(vmf->ptl);
 out:
+	hugetlb_private_invalidate_unlock(vma);
 	hugetlb_vma_unlock_read(vma);
 
 	/*
@@ -6353,8 +6372,17 @@ vm_fault_t hugetlb_fault(struct mm_struct *mm, struct vm_area_struct *vma,
 	 * being called elsewhere and making the vmf.pte no longer valid.
 	 */
 	hugetlb_vma_lock_read(vma);
+
+	/*
+	 * In private mappings, keep truncation and hole punching out while we
+	 * check EOF and map folios, and while we modify anonymous folios and
+	 * their reservations.
+	 */
+	hugetlb_private_invalidate_lock(vma);
+
 	vmf.pte = huge_pte_alloc(mm, vma, vmf.address, huge_page_size(h));
 	if (!vmf.pte) {
+		hugetlb_private_invalidate_unlock(vma);
 		hugetlb_vma_unlock_read(vma);
 		mutex_unlock(&hugetlb_fault_mutex_table[hash]);
 		return VM_FAULT_OOM;
@@ -6363,8 +6391,9 @@ vm_fault_t hugetlb_fault(struct mm_struct *mm, struct vm_area_struct *vma,
 	vmf.orig_pte = huge_ptep_get(mm, vmf.address, vmf.pte);
 	if (huge_pte_none(vmf.orig_pte))
 		/*
-		 * hugetlb_no_page will drop vma lock and hugetlb fault
-		 * mutex internally, which make us return immediately.
+		 * hugetlb_no_page will drop the invalidate lock, vma lock and
+		 * hugetlb fault mutex internally, which make us return
+		 * immediately.
 		 */
 		return hugetlb_no_page(mapping, &vmf);
 
@@ -6393,12 +6422,13 @@ vm_fault_t hugetlb_fault(struct mm_struct *mm, struct vm_area_struct *vma,
 
 		if (softleaf_is_migration(softleaf)) {
 			/*
-			 * Release the hugetlb fault lock now, but retain
-			 * the vma lock, because it is needed to guard the
-			 * huge_pte_lockptr() later in
+			 * Release the hugetlb fault lock and the invalidate
+			 * lock now, but retain the vma lock, because it is
+			 * needed to guard the huge_pte_lockptr() later in
 			 * migration_entry_wait_huge(). The vma lock will
 			 * be released there.
 			 */
+			hugetlb_private_invalidate_unlock(vma);
 			mutex_unlock(&hugetlb_fault_mutex_table[hash]);
 			migration_entry_wait_huge(vma, vmf.address, vmf.pte);
 			return 0;
@@ -6484,6 +6514,7 @@ vm_fault_t hugetlb_fault(struct mm_struct *mm, struct vm_area_struct *vma,
 	    (flags & FAULT_FLAG_WRITE) && !huge_pte_write(vmf.orig_pte)) {
 		if (userfaultfd_wp(vma) && !userfaultfd_wp_async(vma)) {
 			spin_unlock(vmf.ptl);
+			hugetlb_private_invalidate_unlock(vma);
 			hugetlb_vma_unlock_read(vma);
 			mutex_unlock(&hugetlb_fault_mutex_table[hash]);
 			return handle_userfault(&vmf, VM_UFFD_WP);
@@ -6528,6 +6559,7 @@ vm_fault_t hugetlb_fault(struct mm_struct *mm, struct vm_area_struct *vma,
 out_ptl:
 	spin_unlock(vmf.ptl);
 out_mutex:
+	hugetlb_private_invalidate_unlock(vma);
 	hugetlb_vma_unlock_read(vma);
 
 	/*
