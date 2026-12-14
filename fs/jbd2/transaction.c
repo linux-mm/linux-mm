@@ -203,7 +203,7 @@ static int jbd2_max_user_trans_buffers(journal_t *journal)
  * Note: because j_state_lock may be dropped depending on the return
  * value, we need to fake out sparse so ti doesn't complain about a
  * locking imbalance.  Callers of add_transaction_credits will need to
- * make a similar accomodation.
+ * make a similar accommodation.
  */
 static int add_transaction_credits(journal_t *journal, int blocks,
 				   int rsv_blocks)
