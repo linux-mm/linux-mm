@@ -48,8 +48,10 @@
  * hugetlbfs PageHuge() take locks in this order:
  *   hugetlb_fault_mutex (hugetlbfs specific page fault mutex)
  *     vma_lock (hugetlb specific lock for pmd_sharing)
- *       mapping->invalidate_lock (when allocating page cache folios, and
- *                                 during faults in private mappings)
+ *       mapping->invalidate_lock (when allocating page cache folios,
+ *                                 during faults in private mappings, and
+ *                                 during UFFDIO_COPY, UFFDIO_POISON and
+ *                                 UFFDIO_CONTINUE)
  *         folio_lock
  *           mapping->i_mmap_rwsem (also used for hugetlb pmd sharing)
  */

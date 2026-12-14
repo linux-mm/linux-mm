@@ -6197,6 +6197,10 @@ static vm_fault_t hugetlb_no_page(struct address_space *mapping,
 			folio_lock(folio);
 		}
 	} else {
+		/* fallocate() and truncation can leave folios beyond EOF. */
+		if (!hugetlb_pgoff_valid(mapping, vmf->pgoff, /* partial= */ true))
+			goto backout_unlocked;
+
 		/*
 		 * If memory error occurs between mmap() and fault, some process
 		 * don't have hwpoisoned swap entry for errored virtual address.
@@ -6642,20 +6646,19 @@ int hugetlb_mfill_atomic_pte(pte_t *dst_pte,
 	pte_t dst_ptep;
 
 	/*
-	 * Check EOF and keep truncation out until we mapped the new folio or
+	 * Check EOF and keep truncation out until we mapped the folio or
 	 * installed the poison marker: truncation unmaps or removes it
-	 * afterwards.
+	 * afterwards. UFFDIO_CONTINUE checks EOF after looking up the folio.
 	 */
-	if (!is_continue) {
-		filemap_invalidate_lock_shared(mapping);
-		if (!hugetlb_pgoff_valid(mapping, idx, /* partial= */ false)) {
-			if (*foliop) {
-				folio_put(*foliop);
-				*foliop = NULL;
-			}
-			ret = -EFAULT;
-			goto out;
+	filemap_invalidate_lock_shared(mapping);
+	if (!is_continue &&
+	    !hugetlb_pgoff_valid(mapping, idx, /* partial= */ false)) {
+		if (*foliop) {
+			folio_put(*foliop);
+			*foliop = NULL;
 		}
+		ret = -EFAULT;
+		goto out;
 	}
 
 	if (uffd_flags_mode_is(flags, MFILL_ATOMIC_POISON)) {
@@ -6685,6 +6688,12 @@ int hugetlb_mfill_atomic_pte(pte_t *dst_pte,
 		folio = filemap_lock_hugetlb_folio(h, mapping, idx);
 		if (IS_ERR(folio))
 			goto out;
+		/* fallocate() and truncation can leave folios beyond EOF. */
+		if (!hugetlb_pgoff_valid(mapping, idx, /* partial= */ true)) {
+			folio_unlock(folio);
+			folio_put(folio);
+			goto out;
+		}
 		folio_in_pagecache = true;
 	} else if (!*foliop) {
 		/* If a folio already exists, then it's UFFDIO_COPY for
@@ -6841,8 +6850,7 @@ int hugetlb_mfill_atomic_pte(pte_t *dst_pte,
 	spin_unlock(ptl);
 	ret = 0;
 out:
-	if (!is_continue)
-		filemap_invalidate_unlock_shared(mapping);
+	filemap_invalidate_unlock_shared(mapping);
 	return ret;
 out_release_unlock:
 	spin_unlock(ptl);
