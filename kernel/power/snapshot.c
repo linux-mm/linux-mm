@@ -1278,6 +1278,7 @@ static void mark_free_pages(struct zone *zone)
 			 * Free page contents are not preserved across hibernation.
 			 */
 			ClearPageReported(page);
+			ClearPageZeroed(page);
 
 			pfn = page_to_pfn(page);
 			for (i = 0; i < (1UL << order); i++) {
