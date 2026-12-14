@@ -490,6 +490,111 @@ static inline int copy_mc_highpage(struct page *to, struct page *from)
 }
 #endif
 
+/*
+ * Return true if a page range can be copied with one copy_mc_to_kernel() call.
+ * That call does not reschedule, so the kernel must be preemptible, and the
+ * pages must be in the linear map.
+ */
+static inline bool copy_mc_can_batch(void)
+{
+	return IS_ENABLED(CONFIG_ARCH_HAS_COPY_MC) &&
+	       IS_ENABLED(CONFIG_PREEMPTION) && !IS_ENABLED(CONFIG_HIGHMEM);
+}
+
+/* Only valid if copy_mc_can_batch() returns true. */
+static inline int __copy_mc_pages(struct page *to, struct page *from,
+				  unsigned long nr_pages)
+{
+	unsigned long len = nr_pages << PAGE_SHIFT;
+	unsigned long ret;
+
+	ret = copy_mc_to_kernel(page_address(to), page_address(from), len);
+	if (!ret)
+		return 0;
+
+	memory_failure_queue(page_to_pfn(from) + ((len - ret) >> PAGE_SHIFT), 0);
+	return -EHWPOISON;
+}
+
+/**
+ * copy_mc_highpages() - copy a page range with machine check handling
+ * @to: first destination page
+ * @from: first source page
+ * @nr_pages: number of pages
+ *
+ * Range variant of copy_mc_highpage(). On a machine check, the poisoned
+ * source page is queued for memory_failure().
+ *
+ * Context: Process context. May sleep.
+ * Return: 0 on success, -EHWPOISON if a machine check was handled.
+ */
+static inline int copy_mc_highpages(struct page *to, struct page *from,
+		unsigned long nr_pages)
+{
+	unsigned long i;
+
+	might_sleep();
+
+	if (copy_mc_can_batch()) {
+		if (__copy_mc_pages(to, from, nr_pages))
+			return -EHWPOISON;
+		for (i = 0; i < nr_pages; i++)
+			kmsan_copy_page_meta(to + i, from + i);
+		return 0;
+	}
+
+	for (i = 0; i < nr_pages; i++) {
+		cond_resched();
+		if (copy_mc_highpage(to + i, from + i))
+			return -EHWPOISON;
+	}
+	return 0;
+}
+
+/**
+ * copy_mc_user_highpages() - copy a page range to be mapped to user space,
+ *			      with machine check handling
+ * @to: first destination page
+ * @from: first source page
+ * @vaddr: user address the first destination page will be mapped at
+ * @vma: VMA the destination will be mapped in
+ * @nr_pages: number of pages
+ *
+ * Range variant of copy_mc_user_highpage(). On a machine check, the poisoned
+ * source page is queued for memory_failure().
+ *
+ * Context: Process context. May sleep.
+ * Return: 0 on success, -EHWPOISON if a machine check was handled.
+ */
+static inline int copy_mc_user_highpages(struct page *to, struct page *from,
+		unsigned long vaddr, struct vm_area_struct *vma,
+		unsigned long nr_pages)
+{
+	unsigned long i;
+
+	might_sleep();
+
+	/*
+	 * Where we can batch, copy_mc_user_highpage() does not use @vaddr,
+	 * @vma or copy_user_page() either, so a single call is equivalent.
+	 */
+	if (copy_mc_can_batch()) {
+		if (__copy_mc_pages(to, from, nr_pages))
+			return -EHWPOISON;
+		for (i = 0; i < nr_pages; i++)
+			kmsan_unpoison_memory(page_address(to + i), PAGE_SIZE);
+		return 0;
+	}
+
+	for (i = 0; i < nr_pages; i++) {
+		cond_resched();
+		if (copy_mc_user_highpage(to + i, from + i,
+					  vaddr + i * PAGE_SIZE, vma))
+			return -EHWPOISON;
+	}
+	return 0;
+}
+
 static inline void memcpy_page(struct page *dst_page, size_t dst_off,
 			       struct page *src_page, size_t src_off,
 			       size_t len)
