@@ -789,6 +789,7 @@ struct damos *damon_new_scheme(struct damos_access_pattern *pattern,
 
 	scheme->migrate_dests = (struct damos_migrate_dests){};
 	scheme->target_nid = target_nid;
+	scheme->target_zone = DAMOS_NO_TARGET_ZONE;
 
 	return scheme;
 }
@@ -1581,6 +1582,7 @@ static int damos_commit(struct damos *dst, struct damos *src)
 	if (dst->wmarks.metric != DAMOS_WMARK_NONE)
 		dst->wmarks.activated = activated;
 	dst->target_nid = src->target_nid;
+	dst->target_zone = src->target_zone;
 
 	err = damos_commit_dests(&dst->migrate_dests, &src->migrate_dests);
 	if (err)

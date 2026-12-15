@@ -994,7 +994,8 @@ static unsigned long damos_va_migrate(struct damon_target *target,
 
 	for (int i = 0; i < nr_dests; i++) {
 		nid = use_target_nid ? s->target_nid : dests->node_id_arr[i];
-		applied += damon_migrate_pages(&priv.migration_lists[i], nid);
+		applied += damon_migrate_pages(&priv.migration_lists[i], nid,
+					       DAMOS_NO_TARGET_ZONE);
 		cond_resched();
 	}
 

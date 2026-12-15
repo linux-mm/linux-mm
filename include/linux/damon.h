@@ -533,6 +533,7 @@ struct damos_migrate_dests {
  * @wmarks:		Watermarks for automated (in)activation of this scheme.
  * @migrate_dests:	Destination nodes if @action is "migrate_{hot,cold}".
  * @target_nid:		Destination node if @action is "migrate_{hot,cold}".
+ * @target_zone:	Destination zone ceiling if @action is "migrate_{hot,cold}".
  * @stat:		Statistics of this scheme.
  * @max_nr_snapshots:	Upper limit of nr_snapshots stat.
  *
@@ -554,6 +555,12 @@ struct damos_migrate_dests {
  * @target_nid is used to set the migration target node for migrate_hot or
  * migrate_cold actions, and @migrate_dests is unset.
  *
+ * @target_zone optionally caps the destination zone for migrate_hot or
+ * migrate_cold actions: the destination folio is allocated no higher than
+ * this zone of the target node, which allows migrating pages into a specific
+ * sibling zone of the same node. Set to DAMOS_NO_TARGET_ZONE to leave the
+ * destination zone unconstrained (the default).
+ *
  * Before applying the &action to a memory region, &struct damon_operations
  * implementation could check pages of the region and skip &action to respect
  * &struct damos_filter.
@@ -563,6 +570,9 @@ struct damos_migrate_dests {
  * If &max_nr_snapshots is set as non-zero and &stat.nr_snapshots equals or is
  * greater than it, the scheme is deactivated.
  */
+/* @target_zone value meaning "do not constrain the destination zone". */
+#define DAMOS_NO_TARGET_ZONE (-1)
+
 struct damos {
 	struct damos_access_pattern pattern;
 	enum damos_action action;
@@ -572,6 +582,7 @@ struct damos {
 	union {
 		struct {
 			int target_nid;
+			int target_zone;
 			struct damos_migrate_dests migrate_dests;
 		};
 	};
