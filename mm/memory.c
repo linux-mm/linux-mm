@@ -4911,6 +4911,9 @@ static unsigned long thp_swapin_suitable_orders(struct vm_fault *vmf)
 	pte_t *pte;
 	int order;
 
+	if (!IS_ENABLED(CONFIG_THP_SWAP))
+		return 0;
+
 	/*
 	 * If uffd is active for the vma we need per-page fault fidelity to
 	 * maintain the uffd semantics.
