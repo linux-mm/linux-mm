@@ -22,6 +22,7 @@
 
 #include <linux/cache.h>
 #include <linux/cc_platform.h>
+#include <linux/cc_shared.h>
 #include <linux/ctype.h>
 #include <linux/debugfs.h>
 #include <linux/dma-direct.h>
@@ -39,7 +40,6 @@
 #include <linux/pfn.h>
 #include <linux/rculist.h>
 #include <linux/scatterlist.h>
-#include <linux/set_memory.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/swiotlb.h>
@@ -329,6 +329,15 @@ static inline unsigned long nr_slots(u64 val)
 	return DIV_ROUND_UP(val, IO_TLB_SIZE);
 }
 
+static unsigned long swiotlb_align_nslabs(unsigned long nslabs)
+{
+	unsigned long bytes = nslabs << IO_TLB_SHIFT;
+
+	bytes = ALIGN(bytes, cc_shared_granule_size());
+
+	return bytes >> IO_TLB_SHIFT;
+}
+
 static void swiotlb_mark_pool_used(struct io_tlb_pool *pool)
 {
 	unsigned long i;
@@ -368,13 +377,13 @@ void __init swiotlb_update_mem_attributes(void)
 
 	if (!mem->nslabs || mem->late_alloc)
 		return;
-	bytes = PAGE_ALIGN(mem->nslabs << IO_TLB_SHIFT);
+
+	bytes = mem->nslabs << IO_TLB_SHIFT;
 
 	if (io_tlb_default_mem.cc_shared) {
 		int ret;
 
-		ret = set_memory_decrypted((unsigned long)mem->vaddr,
-					   bytes >> PAGE_SHIFT);
+		ret = cc_make_shared(mem->vaddr, bytes);
 		if (ret) {
 			pr_warn("Failed to decrypt default memory pool, disabling it\n");
 			swiotlb_mark_pool_used(mem);
@@ -382,9 +391,9 @@ void __init swiotlb_update_mem_attributes(void)
 	}
 }
 
-static void swiotlb_init_io_tlb_pool(struct io_tlb_pool *mem, phys_addr_t start,
-		void *vaddr, unsigned long nslabs, bool late_alloc,
-		unsigned int nareas)
+static void swiotlb_init_io_tlb_pool(struct io_tlb_pool *mem,
+		phys_addr_t start, void *vaddr, unsigned long nslabs,
+		bool late_alloc, unsigned int nareas, bool cc_shared)
 {
 	unsigned long bytes = nslabs << IO_TLB_SHIFT, i;
 
@@ -409,7 +418,10 @@ static void swiotlb_init_io_tlb_pool(struct io_tlb_pool *mem, phys_addr_t start,
 		mem->slots[i].pad_slots = 0;
 	}
 
-	memset(vaddr, 0, bytes);
+	/* Shared pools are zeroed when transitioned to shared memory. */
+	if (!cc_shared)
+		memset(vaddr, 0, bytes);
+
 	mem->vaddr = vaddr;
 	return;
 }
@@ -432,10 +444,11 @@ static void add_mem_pool(struct io_tlb_mem *mem, struct io_tlb_pool *pool)
 }
 
 static void __init *swiotlb_memblock_alloc(unsigned long nslabs,
-		unsigned int flags,
+		unsigned long *alloc_nslabs, unsigned int flags,
 		int (*remap)(void *tlb, unsigned long nslabs))
 {
-	size_t bytes = PAGE_ALIGN(nslabs << IO_TLB_SHIFT);
+	unsigned long aligned_nslabs = swiotlb_align_nslabs(nslabs);
+	size_t bytes = aligned_nslabs << IO_TLB_SHIFT;
 	void *tlb;
 
 	/*
@@ -444,9 +457,9 @@ static void __init *swiotlb_memblock_alloc(unsigned long nslabs,
 	 * memory encryption.
 	 */
 	if (flags & SWIOTLB_ANY)
-		tlb = memblock_alloc(bytes, PAGE_SIZE);
+		tlb = memblock_alloc(bytes, cc_shared_granule_size());
 	else
-		tlb = memblock_alloc_low(bytes, PAGE_SIZE);
+		tlb = memblock_alloc_low(bytes, cc_shared_granule_size());
 
 	if (!tlb) {
 		pr_warn("%s: Failed to allocate %zu bytes tlb structure\n",
@@ -454,12 +467,13 @@ static void __init *swiotlb_memblock_alloc(unsigned long nslabs,
 		return NULL;
 	}
 
-	if (remap && remap(tlb, nslabs) < 0) {
-		memblock_free(tlb, PAGE_ALIGN(bytes));
+	if (remap && remap(tlb, aligned_nslabs) < 0) {
+		memblock_free(tlb, bytes);
 		pr_warn("%s: Failed to remap %zu bytes\n", __func__, bytes);
 		return NULL;
 	}
 
+	*alloc_nslabs = aligned_nslabs;
 	return tlb;
 }
 
@@ -472,6 +486,7 @@ void __init swiotlb_init_remap(bool addressing_limit, unsigned int flags,
 {
 	struct io_tlb_pool *mem = &io_tlb_default_mem.defpool;
 	unsigned long nslabs;
+	unsigned long alloc_nslabs;
 	unsigned int nareas;
 	size_t alloc_size;
 	void *tlb;
@@ -496,13 +511,15 @@ void __init swiotlb_init_remap(bool addressing_limit, unsigned int flags,
 		swiotlb_adjust_nareas(num_possible_cpus());
 
 	nslabs = default_nslabs;
-	nareas = limit_nareas(default_nareas, nslabs);
-	while ((tlb = swiotlb_memblock_alloc(nslabs, flags, remap)) == NULL) {
+	while ((tlb = swiotlb_memblock_alloc(nslabs, &alloc_nslabs, flags,
+					     remap)) == NULL) {
 		if (nslabs <= IO_TLB_MIN_SLABS)
 			return;
 		nslabs = ALIGN(nslabs >> 1, IO_TLB_SEGSIZE);
-		nareas = limit_nareas(nareas, nslabs);
 	}
+
+	nslabs = alloc_nslabs;
+	nareas = limit_nareas(default_nareas, nslabs);
 
 	if (default_nslabs != nslabs) {
 		pr_info("SWIOTLB bounce buffer size adjusted %lu -> %lu slabs",
@@ -525,7 +542,8 @@ void __init swiotlb_init_remap(bool addressing_limit, unsigned int flags,
 		return;
 	}
 
-	swiotlb_init_io_tlb_pool(mem, __pa(tlb), tlb, nslabs, false, nareas);
+	swiotlb_init_io_tlb_pool(mem, __pa(tlb), tlb, nslabs, false, nareas,
+				 cc_platform_has(CC_ATTR_MEM_ENCRYPT));
 	add_mem_pool(&io_tlb_default_mem, mem);
 
 	if (flags & SWIOTLB_VERBOSE)
@@ -548,8 +566,8 @@ int swiotlb_init_late(size_t size, gfp_t gfp_mask,
 	struct io_tlb_pool *mem = &io_tlb_default_mem.defpool;
 	unsigned long nslabs = ALIGN(size >> IO_TLB_SHIFT, IO_TLB_SEGSIZE);
 	unsigned int order, area_order, slot_order;
-	bool leak_pages = false;
 	unsigned int nareas;
+	size_t alloc_size;
 	unsigned char *vstart = NULL;
 	bool retried = false;
 	int rc = 0;
@@ -581,10 +599,16 @@ retry:
 	nslabs = SLABS_PER_PAGE << order;
 
 	while ((SLABS_PER_PAGE << order) > IO_TLB_MIN_SLABS) {
-		vstart = (void *)__get_free_pages(gfp_mask | __GFP_NOWARN,
-						  order);
+		alloc_size = PAGE_SIZE << order;
+		if (io_tlb_default_mem.cc_shared)
+			vstart = alloc_cc_shared(gfp_mask | __GFP_NOWARN,
+						 alloc_size);
+		else
+			vstart = (void *)__get_free_pages(gfp_mask | __GFP_NOWARN,
+							  order);
 		if (vstart)
 			break;
+
 		order--;
 		nslabs = SLABS_PER_PAGE << order;
 		retried = true;
@@ -593,21 +617,37 @@ retry:
 	if (!vstart)
 		return -ENOMEM;
 
-	if (remap)
-		rc = remap(vstart, nslabs);
-	if (rc) {
-		free_pages((unsigned long)vstart, order);
+	if (io_tlb_default_mem.cc_shared)
+		alloc_size = cc_shared_alloc_size(vstart);
 
-		nslabs = ALIGN(nslabs >> 1, IO_TLB_SEGSIZE);
-		if (nslabs < IO_TLB_MIN_SLABS)
-			return rc;
-		retried = true;
-		goto retry;
+	nslabs = alloc_size >> IO_TLB_SHIFT;
+
+	if (remap) {
+		rc = remap(vstart, nslabs);
+		if (rc) {
+			if (io_tlb_default_mem.cc_shared)
+				free_cc_shared(vstart);
+			else
+				free_pages((unsigned long)vstart, order);
+			/*
+			 * order records the requested size; nslabs
+			 * includes allocation rounding. Halve the request
+			 * so retries reach IO_TLB_MIN_SLABS. Halving
+			 * nslabs could repeat the same request
+			 * indefinitely.
+			 */
+			nslabs = ALIGN((SLABS_PER_PAGE << order) >> 1, IO_TLB_SEGSIZE);
+			if (nslabs <= IO_TLB_MIN_SLABS)
+				return rc;
+
+			retried = true;
+			goto retry;
+		}
 	}
 
 	if (retried) {
 		pr_warn("only able to allocate %ld MB\n",
-			(PAGE_SIZE << order) >> 20);
+			(nslabs << IO_TLB_SHIFT) >> 20);
 	}
 
 	rc = -ENOMEM;
@@ -624,28 +664,19 @@ retry:
 	if (!mem->slots)
 		goto error_slots;
 
-	if (io_tlb_default_mem.cc_shared) {
-		rc = set_memory_decrypted((unsigned long)vstart,
-					  (nslabs << IO_TLB_SHIFT) >> PAGE_SHIFT);
-		if (rc) {
-			leak_pages = true;
-			goto error_decrypt;
-		}
-	}
-
 	swiotlb_init_io_tlb_pool(mem, virt_to_phys(vstart), vstart, nslabs, true,
-				 nareas);
+				 nareas, io_tlb_default_mem.cc_shared);
 	add_mem_pool(&io_tlb_default_mem, mem);
 
 	swiotlb_print_info();
 	return 0;
 
-error_decrypt:
-	free_pages((unsigned long)mem->slots, slot_order);
 error_slots:
 	free_pages((unsigned long)mem->areas, area_order);
 error_area:
-	if (!leak_pages)
+	if (io_tlb_default_mem.cc_shared)
+		free_cc_shared(vstart);
+	else
 		free_pages((unsigned long)vstart, order);
 	return rc;
 }
@@ -653,7 +684,6 @@ error_area:
 void __init swiotlb_exit(void)
 {
 	struct io_tlb_pool *mem = &io_tlb_default_mem.defpool;
-	bool leak_pages = false;
 	unsigned long tbl_vaddr;
 	size_t tbl_size, slots_size;
 	unsigned int area_order;
@@ -677,22 +707,25 @@ void __init swiotlb_exit(void)
 	io_tlb_default_mem.nslabs = 0;
 #endif
 	tbl_vaddr = (unsigned long)phys_to_virt(mem->start);
-	tbl_size = PAGE_ALIGN(mem->end - mem->start);
+	tbl_size = mem->end - mem->start;
 	slots_size = PAGE_ALIGN(array_size(sizeof(*mem->slots), mem->nslabs));
-
-	if (io_tlb_default_mem.cc_shared) {
-		if (set_memory_encrypted(tbl_vaddr, tbl_size >> PAGE_SHIFT))
-			leak_pages = true;
-	}
 
 	if (mem->late_alloc) {
 		area_order = get_order(array_size(sizeof(*mem->areas),
 			mem->nareas));
 		free_pages((unsigned long)mem->areas, area_order);
-		if (!leak_pages)
+		if (io_tlb_default_mem.cc_shared)
+			free_cc_shared((void *)tbl_vaddr);
+		else
 			free_pages(tbl_vaddr, get_order(tbl_size));
 		free_pages((unsigned long)mem->slots, get_order(slots_size));
 	} else {
+		bool leak_pages = false;
+
+		if (io_tlb_default_mem.cc_shared &&
+		    cc_make_private((void *)tbl_vaddr, tbl_size))
+			leak_pages = true;
+
 		memblock_free(mem->areas,
 			array_size(sizeof(*mem->areas), mem->nareas));
 		if (!leak_pages)
@@ -711,42 +744,49 @@ void __init swiotlb_exit(void)
  * @bytes:	Size of the buffer.
  * @phys_limit:	Maximum allowed physical address of the buffer.
  * @attrs:	DMA attributes for the allocation.
+ * @alloc_size: Receives the actual allocation size on success.
  *
- * Allocate pages from the buddy allocator. If successful, make the allocated
- * pages decrypted that they can be used for DMA.
+ * Allocate private or shared pages from the buddy allocator.
  *
- * Return: Decrypted pages, %NULL on allocation failure, or ERR_PTR(-EAGAIN)
+ * Return: Allocated pages, %NULL on allocation failure, or ERR_PTR(-EAGAIN)
  * if the allocated physical address was above @phys_limit.
  */
 static struct page *alloc_dma_pages(gfp_t gfp, size_t bytes,
-		u64 phys_limit, unsigned long attrs)
+		u64 phys_limit, unsigned long attrs, size_t *alloc_size)
 {
-	unsigned int order = get_order(bytes);
 	bool cc_shared = attrs & __DMA_ATTR_ALLOC_CC_SHARED;
+	unsigned int order = get_order(bytes);
 	struct page *page;
 	phys_addr_t paddr;
 	void *vaddr;
 
-	page = alloc_pages(gfp, order);
-	if (!page)
-		return NULL;
+	if (cc_shared) {
+		vaddr = alloc_cc_shared(gfp, bytes);
+		if (!vaddr)
+			return NULL;
+
+		page = virt_to_page(vaddr);
+		bytes = cc_shared_alloc_size(vaddr);
+	} else {
+		page = alloc_pages(gfp, order);
+		if (!page)
+			return NULL;
+
+		bytes = PAGE_SIZE << order;
+	}
 
 	paddr = page_to_phys(page);
-	if (paddr + bytes - 1 > phys_limit) {
-		__free_pages(page, order);
+	if (paddr > phys_limit || bytes - 1 > phys_limit - paddr) {
+		if (cc_shared)
+			free_cc_shared(vaddr);
+		else
+			__free_pages(page, order);
+
 		return ERR_PTR(-EAGAIN);
 	}
 
-	vaddr = phys_to_virt(paddr);
-	if (cc_shared && set_memory_decrypted((unsigned long)vaddr, PFN_UP(bytes)))
-		goto error;
+	*alloc_size = bytes;
 	return page;
-
-error:
-	/* Intentional leak if pages cannot be encrypted again. */
-	if (cc_shared && !set_memory_encrypted((unsigned long)vaddr, PFN_UP(bytes)))
-		__free_pages(page, order);
-	return NULL;
 }
 
 /**
@@ -757,15 +797,19 @@ error:
  * @phys_limit:	Maximum allowed physical address of the buffer.
  * @gfp:	GFP flags for the allocation.
  * @vaddr:	Receives the virtual address for the allocated buffer.
+ * @alloc_size: Returns the usable buffer size on success.
  *
  * Return: Allocated pages, or %NULL on allocation failure.
  */
 static struct page *swiotlb_alloc_tlb(struct device *dev,
 		struct io_tlb_mem *mem, size_t bytes,
-		u64 phys_limit, gfp_t gfp, void **vaddr)
+		u64 phys_limit, gfp_t gfp, void **vaddr, size_t *alloc_size)
 {
 	struct page *page;
-	unsigned long attrs = mem->cc_shared ? __DMA_ATTR_ALLOC_CC_SHARED : 0;
+	unsigned long attrs = 0;
+
+	if (mem->cc_shared)
+		attrs = __DMA_ATTR_ALLOC_CC_SHARED;
 
 	*vaddr = NULL;
 	/*
@@ -777,8 +821,12 @@ static struct page *swiotlb_alloc_tlb(struct device *dev,
 		if (!IS_ENABLED(CONFIG_DMA_COHERENT_POOL))
 			return NULL;
 
-		return dma_alloc_from_pool(dev, bytes, vaddr, gfp,
-					   attrs, dma_coherent_ok);
+		page = dma_alloc_from_pool(dev, bytes, vaddr, gfp, attrs,
+					   dma_coherent_ok);
+		if (page)
+			*alloc_size = bytes;
+
+		return page;
 	}
 
 	gfp &= ~GFP_ZONEMASK;
@@ -787,7 +835,8 @@ static struct page *swiotlb_alloc_tlb(struct device *dev,
 	else if (phys_limit <= DMA_BIT_MASK(32))
 		gfp |= __GFP_DMA32;
 
-	while (IS_ERR(page = alloc_dma_pages(gfp, bytes, phys_limit, attrs))) {
+	while (IS_ERR(page = alloc_dma_pages(gfp, bytes, phys_limit, attrs,
+					     alloc_size))) {
 		if (IS_ENABLED(CONFIG_ZONE_DMA32) &&
 		    phys_limit < DMA_BIT_MASK(64) &&
 		    !(gfp & (__GFP_DMA32 | __GFP_DMA)))
@@ -817,9 +866,9 @@ static void swiotlb_free_tlb(void *vaddr, size_t bytes, bool cc_shared)
 	    dma_free_from_pool(NULL, vaddr, bytes))
 		return;
 
-	/* Intentional leak if pages cannot be encrypted again. */
-	if (!cc_shared ||
-	    !set_memory_encrypted((unsigned long)vaddr, PFN_UP(bytes)))
+	if (cc_shared)
+		free_cc_shared(vaddr);
+	else
 		__free_pages(virt_to_page(vaddr), get_order(bytes));
 }
 
@@ -834,8 +883,9 @@ static void swiotlb_free_tlb(void *vaddr, size_t bytes, bool cc_shared)
  * @gfp:	GFP flags for the allocations.
  *
  * Allocate and initialize a new IO TLB memory pool. The actual number of
- * slabs may be reduced if allocation of @nslabs fails. If even
- * @minslabs cannot be allocated, this function fails.
+ * slabs may be reduced if allocation of @nslabs fails, or increased to use
+ * allocation padding. If even @minslabs cannot be allocated, this function
+ * fails.
  *
  * Return: New memory pool, or %NULL on allocation failure.
  */
@@ -865,13 +915,15 @@ static struct io_tlb_pool *swiotlb_alloc_pool(struct device *dev,
 
 	tlb_size = nslabs << IO_TLB_SHIFT;
 	while (!(tlb = swiotlb_alloc_tlb(dev, mem, tlb_size,
-					 phys_limit, gfp, &tlb_vaddr))) {
+					 phys_limit, gfp, &tlb_vaddr, &tlb_size))) {
 		if (nslabs <= minslabs)
 			goto error_tlb;
 		nslabs = ALIGN(nslabs >> 1, IO_TLB_SEGSIZE);
 		nareas = limit_nareas(nareas, nslabs);
 		tlb_size = nslabs << IO_TLB_SHIFT;
 	}
+
+	nslabs = tlb_size >> IO_TLB_SHIFT;
 
 	slot_order = get_order(array_size(sizeof(*pool->slots), nslabs));
 	pool->slots = (struct io_tlb_slot *)
@@ -880,7 +932,7 @@ static struct io_tlb_pool *swiotlb_alloc_pool(struct device *dev,
 		goto error_slots;
 
 	swiotlb_init_io_tlb_pool(pool, page_to_phys(tlb), tlb_vaddr, nslabs,
-				 true, nareas);
+				 true, nareas, mem->cc_shared);
 	return pool;
 
 error_slots:
@@ -2014,6 +2066,14 @@ static int rmem_swiotlb_device_init(struct reserved_mem *rmem,
 		return -EINVAL;
 	}
 
+	if (cc_platform_has(CC_ATTR_MEM_ENCRYPT) &&
+	    !cc_shared_range_valid(rmem->base, rmem->size)) {
+		dev_err(dev,
+			"Restricted DMA pool must be aligned to %#zx bytes for memory encryption\n",
+			cc_shared_granule_size());
+		return -EINVAL;
+	}
+
 	/*
 	 * Since multiple devices can share the same pool, the private data,
 	 * io_tlb_mem struct, will be initialized by the first device attached
@@ -2062,8 +2122,8 @@ static int rmem_swiotlb_device_init(struct reserved_mem *rmem,
 			int ret;
 
 			mem->cc_shared = true;
-			ret = set_memory_decrypted((unsigned long)phys_to_virt(rmem->base),
-						   (nslabs << IO_TLB_SHIFT) >> PAGE_SHIFT);
+			ret = cc_make_shared(phys_to_virt(rmem->base),
+					     nslabs << IO_TLB_SHIFT);
 			if (ret) {
 				dev_err(dev, "Failed to decrypt restricted DMA pool\n");
 				kfree(pool->areas);
@@ -2076,7 +2136,7 @@ static int rmem_swiotlb_device_init(struct reserved_mem *rmem,
 		}
 
 		swiotlb_init_io_tlb_pool(pool, rmem->base, phys_to_virt(rmem->base),
-					 nslabs, false, nareas);
+					 nslabs, false, nareas, mem->cc_shared);
 		mem->force_bounce = true;
 		mem->for_alloc = true;
 #ifdef CONFIG_SWIOTLB_DYNAMIC

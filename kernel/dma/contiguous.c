@@ -39,6 +39,7 @@
 
 #include <asm/page.h>
 
+#include <linux/cc_shared.h>
 #include <linux/memblock.h>
 #include <linux/err.h>
 #include <linux/sizes.h>
@@ -358,18 +359,40 @@ int __init dma_contiguous_reserve_area(phys_addr_t size, phys_addr_t base,
  * @dev:   Pointer to device for which the allocation is performed.
  * @count: Requested number of pages.
  * @align: Requested alignment of pages (in PAGE_SIZE order).
+ * @attrs: DMA allocation attributes.
  * @no_warn: Avoid printing message about failed allocation.
  *
  * This function allocates memory buffer for specified device. It uses
  * device specific contiguous memory area if available or the default
  * global one. Requires architecture specific dev_get_cma_area() helper
  * function.
+ *
+ * The requested alignment is capped at CONFIG_CMA_ALIGNMENT.
+ * Shared allocations require at least the architecture shared-granule
+ * alignment. Fail the allocation if that exceeds the CMA alignment limit.
+ *
+ * With __DMA_ATTR_ALLOC_CC_SHARED, @count must also be a multiple of the
+ * sharing granule in pages. Callers must round @count before allocation
+ * and pass the same rounded count to dma_release_from_contiguous().
  */
 struct page *dma_alloc_from_contiguous(struct device *dev, size_t count,
-				       unsigned int align, bool no_warn)
+		unsigned int align, unsigned long attrs, bool no_warn)
 {
-	if (align > CONFIG_CMA_ALIGNMENT)
-		align = CONFIG_CMA_ALIGNMENT;
+	unsigned int required_align = 0;
+
+	if (attrs & __DMA_ATTR_ALLOC_CC_SHARED) {
+		size_t granule = cc_shared_granule_size();
+
+		if (!IS_ALIGNED(count, granule >> PAGE_SHIFT))
+			return NULL;
+
+		required_align = get_order(granule);
+	}
+
+	if (required_align > CONFIG_CMA_ALIGNMENT)
+		return NULL;
+
+	align = min(max(align, required_align), CONFIG_CMA_ALIGNMENT);
 
 	return cma_alloc(dev_get_cma_area(dev), count, align, no_warn);
 }
@@ -390,39 +413,38 @@ bool dma_release_from_contiguous(struct device *dev, struct page *pages,
 	return cma_release(dev_get_cma_area(dev), pages, count);
 }
 
-static struct page *cma_alloc_aligned(struct cma *cma, size_t size, gfp_t gfp)
+static struct page *cma_alloc_aligned(struct cma *cma, size_t size, gfp_t gfp,
+				      unsigned int align)
 {
-	unsigned int align = min(get_order(size), CONFIG_CMA_ALIGNMENT);
-
 	return cma_alloc(cma, size >> PAGE_SHIFT, align, gfp & __GFP_NOWARN);
 }
 
-/**
- * dma_alloc_contiguous() - allocate contiguous pages
- * @dev:   Pointer to device for which the allocation is performed.
- * @size:  Requested allocation size.
- * @gfp:   Allocation flags.
- *
- * tries to use device specific contiguous memory area if available, or it
- * tries to use per-numa cma, if the allocation fails, it will fallback to
- * try default global one.
- *
- * Note that it bypass one-page size of allocations from the per-numa and
- * global area as the addresses within one page are always contiguous, so
- * there is no need to waste CMA pages for that kind; it also helps reduce
- * fragmentations.
- */
-struct page *dma_alloc_contiguous(struct device *dev, size_t size, gfp_t gfp)
+static struct page *__dma_alloc_contiguous(struct device *dev, size_t size,
+		gfp_t gfp, unsigned long attrs)
 {
+	unsigned int required_align = 0;
+	unsigned int align = get_order(size);
 #ifdef CONFIG_DMA_NUMA_CMA
-	int nid = dev_to_node(dev);
+	int nid = NUMA_NO_NODE;
+
+	if (dev)
+		nid = dev_to_node(dev);
 #endif
 
 	/* CMA can be used only in the context which permits sleeping */
 	if (!gfpflags_allow_blocking(gfp))
 		return NULL;
-	if (dev->cma_area)
-		return cma_alloc_aligned(dev->cma_area, size, gfp);
+
+	if (attrs & __DMA_ATTR_ALLOC_CC_SHARED)
+		required_align = get_order(cc_shared_granule_size());
+
+	if (required_align > CONFIG_CMA_ALIGNMENT)
+		return NULL;
+
+	align = min(max(align, required_align), CONFIG_CMA_ALIGNMENT);
+	if (dev && dev->cma_area)
+		return cma_alloc_aligned(dev->cma_area, size, gfp, align);
+
 	if (size <= PAGE_SIZE)
 		return NULL;
 
@@ -431,7 +453,7 @@ struct page *dma_alloc_contiguous(struct device *dev, size_t size, gfp_t gfp)
 		struct cma *cma = dma_contiguous_numa_area[nid];
 		struct page *page;
 		if (cma) {
-			page = cma_alloc_aligned(cma, size, gfp);
+			page = cma_alloc_aligned(cma, size, gfp, align);
 			if (page)
 				return page;
 		}
@@ -440,26 +462,45 @@ struct page *dma_alloc_contiguous(struct device *dev, size_t size, gfp_t gfp)
 	if (!dma_contiguous_default_area)
 		return NULL;
 
-	return cma_alloc_aligned(dma_contiguous_default_area, size, gfp);
+	return cma_alloc_aligned(dma_contiguous_default_area, size, gfp, align);
 }
 
 /**
- * dma_free_contiguous() - release allocated pages
- * @dev:   Pointer to device for which the pages were allocated.
- * @page:  Pointer to the allocated pages.
- * @size:  Size of allocated pages.
+ * dma_is_cma_page() - check the DMA CMA areas for a page
+ * @dev: Device used for allocation, or NULL.
+ * @page: Page to check.
  *
- * This function releases memory allocated by dma_alloc_contiguous(). As the
- * cma_release returns false when provided pages do not belong to contiguous
- * area and true otherwise, this function then does a fallback
- * free_pages_exact() upon a false-return.
+ * Match the area selection in dma_free_contiguous(). Range membership alone
+ * does not establish CMA ownership: movable buddy pages can also use CMA
+ * pageblocks. Shared buddy allocations from alloc_cc_shared_node() are
+ * nonmovable, so they cannot come from these areas.
+ *
+ * Return: true if @page lies in one of the selected CMA areas.
  */
-void dma_free_contiguous(struct device *dev, struct page *page, size_t size)
+bool dma_is_cma_page(struct device *dev, struct page *page)
+{
+	struct cma *cma;
+
+	if (dev && dev->cma_area)
+		return cma_contains(dev->cma_area, page, 1);
+
+#ifdef CONFIG_DMA_NUMA_CMA
+	cma = dma_contiguous_numa_area[page_to_nid(page)];
+	if (cma_contains(cma, page, 1))
+		return true;
+
+#endif
+	cma = dma_contiguous_default_area;
+	return cma_contains(cma, page, 1);
+}
+
+static void __dma_free_contiguous(struct device *dev, struct page *page,
+		size_t size)
 {
 	unsigned int count = PAGE_ALIGN(size) >> PAGE_SHIFT;
 
 	/* if dev has its own cma, free page from there */
-	if (dev->cma_area) {
+	if (dev && dev->cma_area) {
 		if (cma_release(dev->cma_area, page, count))
 			return;
 	} else {
@@ -477,6 +518,134 @@ void dma_free_contiguous(struct device *dev, struct page *page, size_t size)
 
 	/* not in any cma, free from buddy */
 	free_pages_exact(page_address(page), size);
+}
+
+/**
+ * __dma_alloc_shared_contiguous() - allocate zeroed shared CMA memory
+ * @dev: Device to allocate for, or NULL for the default/NUMA CMA areas.
+ * @size: Requested allocation size in bytes.
+ * @gfp: Allocation flags.
+ * @alloc_size: Optional output for the actual allocation size, set only on success.
+ *
+ * Return linear-mapped shared memory, or NULL on failure. Release through
+ * dma_free_contiguous() with __DMA_ATTR_ALLOC_CC_SHARED.
+ */
+static struct page *__dma_alloc_shared_contiguous(struct device *dev,
+		size_t size, gfp_t gfp, size_t *alloc_size)
+{
+	unsigned long attrs = __DMA_ATTR_ALLOC_CC_SHARED;
+	struct page *page;
+	void *addr;
+
+	if (cc_shared_round_size(size, &size))
+		return NULL;
+
+	page = __dma_alloc_contiguous(dev, size, gfp, attrs);
+	if (!page)
+		return page;
+
+	/*
+	 * Shared allocations require a linear-map address, but CMA can return
+	 * highmem pages
+	 */
+	if (PageHighMem(page)) {
+		__dma_free_contiguous(dev, page, size);
+		return NULL;
+	}
+
+	addr = page_address(page);
+	if (cc_make_shared(addr, size)) {
+		/* Conversion failure may leave partially shared pages. */
+		pr_warn_ratelimited("leaking shared DMA CMA allocation\n");
+		return NULL;
+	}
+
+	if (alloc_size)
+		*alloc_size = size;
+
+	return page;
+}
+
+/**
+ * __dma_free_shared_contiguous() - restore and release shared CMA memory
+ * @dev: Device used for allocation, or NULL.
+ * @page: First page returned by __dma_alloc_shared_contiguous().
+ * @size: Requested allocation size in bytes.
+ *
+ * Retain the allocation if restoring private state fails.
+ */
+static void __dma_free_shared_contiguous(struct device *dev, struct page *page,
+		size_t size)
+{
+	might_sleep();
+	if (WARN_ON_ONCE(cc_shared_round_size(size, &size)))
+		return;
+
+	if (cc_make_private(page_address(page), size)) {
+		pr_warn_ratelimited("leaking shared DMA CMA allocation\n");
+		return;
+	}
+
+	__dma_free_contiguous(dev, page, size);
+}
+
+/**
+ * dma_alloc_contiguous() - allocate contiguous pages
+ * @dev:   Pointer to device for which the allocation is performed.
+ * @size:  Requested allocation size.
+ * @gfp:   Allocation flags.
+ * @attrs: DMA allocation attributes.
+ * @alloc_size: Optional output for the actual allocation size, set only on success.
+ *
+ * tries to use device specific contiguous memory area if available, or it
+ * tries to use per-numa cma, if the allocation fails, it will fallback to
+ * try default global one.
+ *
+ * Note that it bypass one-page size of allocations from the per-numa and
+ * global area as the addresses within one page are always contiguous, so
+ * there is no need to waste CMA pages for that kind; it also helps reduce
+ * fragmentations.
+ *
+ * With __DMA_ATTR_ALLOC_CC_SHARED, round the size to the sharing granule and
+ * return zeroed, linear-mapped shared CMA memory. Release it with
+ * dma_free_contiguous() using the same attributes and requested size.
+ */
+struct page *dma_alloc_contiguous(struct device *dev, size_t size,
+		gfp_t gfp, unsigned long attrs, size_t *alloc_size)
+{
+	struct page *page;
+
+	if (attrs & __DMA_ATTR_ALLOC_CC_SHARED)
+		return __dma_alloc_shared_contiguous(dev, size, gfp, alloc_size);
+
+	page = __dma_alloc_contiguous(dev, size, gfp, attrs);
+	if (page && alloc_size)
+		*alloc_size = size;
+
+	return page;
+}
+
+/**
+ * dma_free_contiguous() - release allocated pages
+ * @dev:   Pointer to device for which the pages were allocated.
+ * @page:  Pointer to the allocated pages.
+ * @size:  Size of allocated pages.
+ * @attrs: DMA allocation attributes used for allocation.
+ *
+ * Release CMA allocations to their CMA area and other pages to the buddy
+ * allocator.
+ *
+ * With __DMA_ATTR_ALLOC_CC_SHARED, @page must come from a matching shared
+ * allocation. Round @size to the sharing granule and make the memory
+ * private before releasing it to CMA. Retain it if the transition fails.
+ */
+void dma_free_contiguous(struct device *dev, struct page *page, size_t size,
+		unsigned long attrs)
+{
+	if (attrs & __DMA_ATTR_ALLOC_CC_SHARED)
+		return __dma_free_shared_contiguous(dev, page, size);
+
+	__dma_free_contiguous(dev, page, size);
 }
 
 /*
