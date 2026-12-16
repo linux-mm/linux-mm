@@ -1719,6 +1719,7 @@ __latent_entropy int dup_mmap(struct mm_struct *mm, struct mm_struct *oldmm)
 	unsigned long charge = 0;
 	LIST_HEAD(uf);
 	VMA_ITERATOR(vmi, mm, 0);
+	bool needs_uprobes_fixup;
 
 	mmap_assert_write_locked(oldmm);
 	flush_cache_dup_mm(oldmm);
@@ -1740,6 +1741,7 @@ __latent_entropy int dup_mmap(struct mm_struct *mm, struct mm_struct *oldmm)
 	for_each_vma(vmi, mpnt) {
 		struct file *file;
 
+		needs_uprobes_fixup = false;
 		retval = vma_start_write_killable(mpnt);
 		if (retval < 0)
 			goto loop_out;
@@ -1813,6 +1815,8 @@ __latent_entropy int dup_mmap(struct mm_struct *mm, struct mm_struct *oldmm)
 			/* insert tmp into the share list, just after mpnt */
 			mapping_rmap_tree_insert_after(tmp, mpnt, mapping);
 			flush_dcache_mmap_unlock(mapping);
+			if (unlikely(uprobes_fork_deferred_check(mapping)))
+				needs_uprobes_fixup = true;
 			i_mmap_unlock_write(mapping);
 		}
 
@@ -1822,6 +1826,14 @@ __latent_entropy int dup_mmap(struct mm_struct *mm, struct mm_struct *oldmm)
 		if (retval) {
 			mpnt = vma_next(&vmi);
 			goto loop_out;
+		}
+
+		if (unlikely(needs_uprobes_fixup)) {
+			retval = uprobe_queue_fixup(tmp);
+			if (retval) {
+				mpnt = vma_next(&vmi);
+				goto loop_out;
+			}
 		}
 	}
 	/* a new mm has just been created */
