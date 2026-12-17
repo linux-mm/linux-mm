@@ -102,6 +102,9 @@ enum ttu_flags {
 					 * do a final flush if necessary */
 	TTU_RMAP_LOCKED		= 0x80,	/* do not grab rmap lock:
 					 * caller holds it */
+#ifdef CONFIG_PARTIAL_THP
+	TTU_SPLIT_PARTIAL_PMD	= 0x100,	/* split partial PMD if any */
+#endif
 };
 
 #ifdef CONFIG_MMU
@@ -431,6 +434,11 @@ void hugetlb_add_anon_rmap(struct folio *, struct vm_area_struct *,
 void hugetlb_add_new_anon_rmap(struct folio *, struct vm_area_struct *,
 		unsigned long address);
 
+#ifdef CONFIG_PARTIAL_THP
+void folio_add_new_anon_rmap_pte_partial(struct folio *folio,
+	struct page *page, struct vm_area_struct *vma,
+	unsigned long address, unsigned long page_address);
+#endif
 /* See folio_try_dup_anon_rmap_*() */
 static inline int hugetlb_try_dup_anon_rmap(struct folio *folio,
 		struct vm_area_struct *vma)

@@ -1062,6 +1062,16 @@ copy_nonpresent_pte(struct mm_struct *dst_mm, struct mm_struct *src_mm,
 			set_pte_at(dst_mm, addr, dst_pte,
 				   make_pte_marker(marker));
 		return 0;
+#ifdef CONFIG_PARTIAL_THP
+	} else if (softleaf_is_thp_partial(entry)) {
+		/*
+		 * thp_partial_private swap entry is a per-mm placeholder
+		 * tied to the parent's partial THP folio. Do not copy it
+		 * to the child — the child will fault in its own pages.
+		 * Skipping the copy avoids a double folio_put on zap.
+		 */
+		return 0;
+#endif
 	}
 	if (!userfaultfd_protected(dst_vma))
 		pte = pte_swp_clear_uffd(pte);
@@ -1191,6 +1201,10 @@ copy_present_ptes(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma
 	}
 
 	folio = page_folio(page);
+
+#ifdef CONFIG_PARTIAL_THP
+	WARN_ON_ONCE(folio_test_partial_thp(folio));
+#endif
 
 	if (!folio_test_anon(folio) && unlikely(folio_ref_count_over_limit(folio))) {
 		/*
@@ -1342,6 +1356,10 @@ again:
 	do {
 		nr = 1;
 
+#ifdef CONFIG_PARTIAL_THP
+		WARN_ON_ONCE(pmd_partial_thp(*src_pmd));
+#endif
+
 		/*
 		 * We are holding two locks at this point - either of them
 		 * could generate latencies in another task on another CPU.
@@ -1468,6 +1486,12 @@ copy_pmd_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma,
 				continue;
 			/* fall through */
 		}
+
+#ifdef CONFIG_PARTIAL_THP
+		if (pmd_partial_thp(*src_pmd))
+			split_partial_thp_pmd(src_mm, src_vma, src_pmd, addr);
+#endif
+
 		if (pmd_none_or_clear_bad(src_pmd))
 			continue;
 		if (copy_pte_range(dst_vma, src_vma, dst_pmd, src_pmd,
@@ -1772,6 +1796,12 @@ static __always_inline void zap_present_folio_ptes(struct mmu_gather *tlb,
 		/* We don't need up-to-date accessed/dirty bits. */
 		clear_full_ptes(mm, addr, pte, nr, tlb->fullmm);
 		rss[MM_ANONPAGES] -= nr;
+#ifdef CONFIG_PARTIAL_THP
+		if (folio_test_partial_thp(folio)) {
+			partial_thp_faulted_sub(nr, folio);
+			WARN_ON(partial_thp_faulted_count(folio) < 0);
+		}
+#endif
 	}
 	/* Checking a single PTE in a batch is sufficient. */
 	arch_check_zapped_pte(vma, ptent);
@@ -1904,6 +1934,24 @@ static inline int zap_nonpresent_ptes(struct mmu_gather *tlb,
 		   softleaf_is_poison_marker(entry)) {
 		if (!should_zap_cows(details))
 			return 1;
+#ifdef CONFIG_PARTIAL_THP
+	} else if (softleaf_is_thp_partial(entry)) {
+		/*
+		 * pte0 placeholder of a partial THP. The PMD partial flag
+		 * was already cleared by clear_partial_huge_pmd_lock() in
+		 * zap_pmd_range(), so the swap entry now reaches the generic
+		 * zap path. Drop the rmap and the allocation reference that
+		 * create_partial_huge_pmd() took for page 0. No rss update:
+		 * pte0 is never accounted in MM_ANONPAGES.
+		 */
+		struct page *page = softleaf_to_page(entry);
+		struct folio *folio = page_folio(page);
+
+		if (!should_zap_folio(details, folio))
+			return 1;
+		folio_remove_rmap_pte(folio, page, vma);
+		folio_put(folio);
+#endif
 	} else {
 		/* We should have covered all the swap entry types */
 		pr_alert("unrecognized swap entry 0x%lx\n", entry.val);
@@ -2128,6 +2176,11 @@ static inline unsigned long zap_pmd_range(struct mmu_gather *tlb,
 				continue;
 			}
 			/* fall through */
+#ifdef CONFIG_PARTIAL_THP
+		} else if (pmd_partial_thp(*pmd)) {
+			// clear partial thp and go to zap pte
+			clear_partial_huge_pmd_lock(vma->vm_mm, vma, pmd, addr, true);
+#endif
 		} else if (pmd_none(*pmd)) {
 			if (details && details->single_folio)
 				sync_with_folio_pmd_zap(tlb->mm, pmd);
@@ -4206,6 +4259,9 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
 			 * old page will be flushed before it can be reused.
 			 */
 			folio_remove_rmap_pte(old_folio, vmf->page, vma);
+#ifdef CONFIG_PARTIAL_THP
+			WARN_ON_ONCE(folio_test_partial_thp(old_folio));
+#endif
 		}
 
 		/* Free the old page.. */
@@ -5079,6 +5135,14 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 			}
 		} else if (softleaf_is_hwpoison(entry)) {
 			ret = VM_FAULT_HWPOISON;
+#ifdef CONFIG_PARTIAL_THP
+		} else if (softleaf_is_thp_partial(entry)) {
+			ret = partial_meta_fault(vmf, true);
+			if (ret) {
+				WARN_ON_ONCE(ret);
+				ret = 0;
+			}
+#endif
 		} else if (softleaf_is_marker(entry)) {
 			ret = handle_pte_marker(vmf);
 		} else {
@@ -5597,6 +5661,23 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
 				vmf->address, &vmf->ptl);
 		if (!vmf->pte)
 			goto unlock;
+
+#ifdef CONFIG_PARTIAL_THP
+		/*
+		 * Re-check PMD partial flag under pte_lock, same as the private
+		 * page path below. create_partial_huge_pmd sets pmd_partial_thp
+		 * atomically (under pmd_lock) together with pte0, but only fills
+		 * pte0 — the other sub-page PTEs stay none. Without this check a
+		 * concurrent read fault that entered while the pmd was still
+		 * none could install a read-only zero page into a partial-THP
+		 * PTE table, which later forces a spurious partial teardown on
+		 * the first write. Bail out and let the fault be re-routed to
+		 * partial_meta_fault.
+		 */
+		if (pmd_partial_thp(*vmf->pmd))
+			goto unlock;
+#endif
+
 		if (vmf_pte_changed(vmf)) {
 			update_mmu_tlb(vma, vmf->address, vmf->pte);
 			goto unlock;
@@ -5642,6 +5723,17 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
 	vmf->pte = pte_offset_map_lock(vma->vm_mm, vmf->pmd, addr, &vmf->ptl);
 	if (!vmf->pte)
 		goto release;
+
+#ifdef CONFIG_PARTIAL_THP
+	/*
+	 * Re-check PMD partial flag under pte_lock. create_partial_huge_pmd
+	 * sets pmd_partial_thp atomically (under pmd_lock) together with pte0.
+	 * If we see the flag, this PTE table belongs to a partial THP — bail out.
+	 */
+	if (pmd_partial_thp(*vmf->pmd))
+		goto release;
+#endif
+
 	if (nr_pages == 1 && vmf_pte_changed(vmf)) {
 		update_mmu_tlb(vma, addr, vmf->pte);
 		goto release;
@@ -6531,6 +6623,10 @@ static vm_fault_t do_numa_page(struct vm_fault *vmf)
 	if (!folio || folio_is_zone_device(folio))
 		goto out_map;
 
+	/* Do not migrate pages belonging to a partial THP folio */
+	if (folio_nr_pages(folio) == HPAGE_PMD_NR)
+		goto out_map;
+
 	nid = folio_nid(folio);
 	nr_pages = folio_nr_pages(folio);
 
@@ -6733,6 +6829,12 @@ static vm_fault_t handle_pte_fault(struct vm_fault *vmf)
 	} else {
 		pmd_t dummy_pmdval;
 
+#ifdef CONFIG_PARTIAL_THP
+		if (pmd_partial_thp(*vmf->pmd))
+			if (!partial_meta_fault(vmf, false))
+				return 0;
+#endif
+
 		/*
 		 * A regular pmd is established and it can't morph into a huge
 		 * pmd by anon khugepaged, since that takes mmap_lock in write
@@ -6878,6 +6980,17 @@ retry_pud:
 		else
 			return ret;
 	}
+
+#ifdef CONFIG_PARTIAL_THP
+	if (pmd_none(*vmf.pmd) &&
+	    thp_partial_vma_allowable(vma, vm_flags, TVA_PAGEFAULT, PMD_ORDER)) {
+		ret = create_partial_huge_pmd(&vmf);
+		if (ret & VM_FAULT_FALLBACK)
+			goto fallback;
+		else
+			return ret;
+	}
+#endif
 
 	vmf.orig_pmd = pmdp_get_lockless(vmf.pmd);
 	if (pmd_none(vmf.orig_pmd))

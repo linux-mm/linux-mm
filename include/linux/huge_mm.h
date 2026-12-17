@@ -55,6 +55,9 @@ enum transparent_hugepage_flag {
 	TRANSPARENT_HUGEPAGE_DEFRAG_REQ_MADV_FLAG,
 	TRANSPARENT_HUGEPAGE_DEFRAG_KHUGEPAGED_FLAG,
 	TRANSPARENT_HUGEPAGE_USE_ZERO_PAGE_FLAG,
+#ifdef CONFIG_PARTIAL_THP
+	TRANSPARENT_HUGEPAGE_PARTIAL_MAPPED_FLAG,
+#endif
 };
 
 struct kobject;
@@ -185,6 +188,9 @@ extern unsigned long transparent_hugepage_flags;
 extern unsigned long huge_anon_orders_always;
 extern unsigned long huge_anon_orders_madvise;
 extern unsigned long huge_anon_orders_inherit;
+#ifdef CONFIG_PARTIAL_THP
+extern unsigned long huge_anon_orders_partial;
+#endif
 
 static inline bool hugepage_global_enabled(void)
 {
@@ -341,6 +347,31 @@ unsigned long thp_vma_allowable_orders(struct vm_area_struct *vma,
 
 	return __thp_vma_allowable_orders(vma, vm_flags, type, orders);
 }
+
+#ifdef CONFIG_PARTIAL_THP
+extern void partial_thp_remap_clear(struct folio *folio, struct vm_area_struct *vma, unsigned long address);
+extern int zap_partial_thp_pmd(struct mm_struct *mm, struct vm_area_struct *vma,
+			pmd_t *pmd, unsigned long addr);
+extern vm_fault_t create_partial_huge_pmd(struct vm_fault *vmf);
+extern vm_fault_t partial_meta_fault(struct vm_fault *vmf, bool is_swap);
+extern void split_partial_thp_pmd(struct mm_struct *mm, struct vm_area_struct *vma,
+			   pmd_t *pmd, unsigned long addr);
+extern int clear_partial_huge_pmd_lock(struct mm_struct *mm, struct vm_area_struct *vma,
+		 pmd_t *pmd, unsigned long addr, bool locked);
+extern void partial_thp_dec_faulted(struct folio *folio);
+extern long partial_thp_faulted_count(struct folio *folio);
+extern void partial_thp_faulted_sub(long val, struct folio *folio);
+static inline bool thp_partial_vma_allowable(struct vm_area_struct *vma,
+				       vm_flags_t vm_flags,
+				       unsigned long tva_flags,
+				       unsigned long orders)
+{
+	if (!vma_is_anonymous(vma))
+		return 0;
+
+	return test_bit(TRANSPARENT_HUGEPAGE_PARTIAL_MAPPED_FLAG, &transparent_hugepage_flags);
+}
+#endif
 
 struct thpsize {
 	struct kobject kobj;
