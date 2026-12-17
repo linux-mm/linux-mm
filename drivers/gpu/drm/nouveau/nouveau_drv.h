@@ -241,6 +241,15 @@ struct nouveau_drm {
 			    struct ttm_buffer_object *,
 			    struct ttm_resource *, struct ttm_resource *);
 		struct nouveau_channel *chan;
+		/*
+		 * Serializes the users of chan, TTM buffer moves and the dmem
+		 * (SVM) migration copies: the commands they write to its push
+		 * buffer and the fences they emit (nouveau_fence_new() takes
+		 * it for chan). Taken under cli->mutex and svmm->mutex. Never
+		 * allocate memory while holding it: reclaim can take
+		 * svmm->mutex through the mmu notifier.
+		 */
+		struct mutex chan_lock;
 		struct nvif_object copy;
 		int mtrr;
 		int type_vram;
