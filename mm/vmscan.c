@@ -5589,8 +5589,10 @@ static int shrink_one(struct lruvec *lruvec, struct scan_control *sc)
 
 	if (mem_cgroup_below_low(NULL, memcg)) {
 		/* see the comment on MEMCG_NR_GENS */
-		if (READ_ONCE(lruvec->lrugen.seg) != MEMCG_LRU_TAIL)
-			return MEMCG_LRU_TAIL;
+		if (!sc->memcg_low_reclaim) {
+			sc->memcg_low_skipped = 1;
+			return MEMCG_LRU_YOUNG;
+		}
 
 		memcg_memory_event(memcg, MEMCG_LOW);
 	}
@@ -5697,6 +5699,18 @@ restart:
 		goto restart;
 }
 
+static void shrink_all(struct pglist_data *pgdat, struct scan_control *sc)
+{
+	struct mem_cgroup *memcg;
+
+	memcg = mem_cgroup_iter(NULL, NULL, NULL);
+	do {
+		cond_resched();
+
+		shrink_one(mem_cgroup_lruvec(memcg, pgdat), sc);
+	} while ((memcg = mem_cgroup_iter(NULL, memcg, NULL)));
+}
+
 static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 {
 	struct blk_plug plug;
@@ -5747,6 +5761,8 @@ static void lru_gen_shrink_node(struct pglist_data *pgdat, struct scan_control *
 
 	if (mem_cgroup_disabled())
 		shrink_one(mem_cgroup_lruvec(NULL, pgdat), sc);
+	else if (sc->memcg_full_walk)
+		shrink_all(pgdat, sc);
 	else
 		shrink_many(pgdat, sc);
 
