@@ -423,13 +423,20 @@ int
 nouveau_fence_new(struct nouveau_fence **pfence,
 		  struct nouveau_channel *chan)
 {
+	struct nouveau_drm *drm = chan->cli->drm;
+	/* The TTM copy channel is shared with dmem, see ttm.chan_lock */
+	bool shared = chan == drm->ttm.chan;
 	int ret = 0;
 
 	ret = nouveau_fence_create(pfence, chan);
 	if (ret)
 		return ret;
 
+	if (shared)
+		mutex_lock(&drm->ttm.chan_lock);
 	ret = nouveau_fence_emit(*pfence);
+	if (shared)
+		mutex_unlock(&drm->ttm.chan_lock);
 	if (ret)
 		nouveau_fence_unref(pfence);
 

@@ -348,6 +348,7 @@ nouveau_ttm_init(struct nouveau_drm *drm)
 	}
 
 	mutex_init(&drm->ttm.io_reserve_mutex);
+	mutex_init(&drm->ttm.chan_lock);
 	INIT_LIST_HEAD(&drm->ttm.io_reserve_lru);
 
 	NV_INFO(drm, "VRAM: %d MiB\n", (u32)(drm->gem.vram_available >> 20));

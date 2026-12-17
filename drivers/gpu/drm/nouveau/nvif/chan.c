@@ -83,8 +83,14 @@ nvif_chan_gpfifo_wait(struct nvif_chan *chan, u32 gpfifo_nr, u32 push_nr)
 			chan->gpfifo.free += chan->gpfifo.max + 1;
 
 		if (chan->gpfifo.free < gpfifo_nr) {
-			if (!time--)
+			if (!time--) {
+				/*
+				 * Clamped again, as by the GPFIFO push: the
+				 * pushbuffer wait above may have moved the end.
+				 */
+				push->end = push->cur;
 				return -ETIMEDOUT;
+			}
 			udelay(1);
 		}
 	}

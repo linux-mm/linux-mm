@@ -954,22 +954,36 @@ nouveau_bo_move_m2mf(struct ttm_buffer_object *bo, int evict,
 			return ret;
 	}
 
+	/* Allocated here: no allocation under ttm.chan_lock. */
+	ret = nouveau_fence_create(&fence, chan);
+	if (ret)
+		return ret;
+
 	if (drm_drv_uses_atomic_modeset(drm->dev))
 		mutex_lock(&cli->mutex);
 	else
 		mutex_lock_nested(&cli->mutex, SINGLE_DEPTH_NESTING);
 
+	/*
+	 * chan is shared with the dmem migration copies. Under the lock
+	 * nouveau_fence_sync() neither waits nor allocates: nouveau_bo_move()
+	 * waited for the fences of the bo (ttm_bo_wait_ctx()), and
+	 * ttm_bo_handle_move_mem() reserved the fence slot.
+	 */
+	mutex_lock(&drm->ttm.chan_lock);
 	ret = nouveau_fence_sync(nouveau_bo(bo), chan, true, ctx->interruptible);
-	if (ret)
+	if (!ret)
+		ret = drm->ttm.move(chan, bo, bo->resource, new_reg);
+	if (ret) {
+		mutex_unlock(&drm->ttm.chan_lock);
+		goto out_free;
+	}
+	ret = nouveau_fence_emit(fence);
+	mutex_unlock(&drm->ttm.chan_lock);
+	if (ret) {
+		nouveau_fence_unref(&fence);
 		goto out_unlock;
-
-	ret = drm->ttm.move(chan, bo, bo->resource, new_reg);
-	if (ret)
-		goto out_unlock;
-
-	ret = nouveau_fence_new(&fence, chan);
-	if (ret)
-		goto out_unlock;
+	}
 
 	/* TODO: figure out a better solution here
 	 *
@@ -983,7 +997,11 @@ nouveau_bo_move_m2mf(struct ttm_buffer_object *bo, int evict,
 	ret = ttm_bo_move_accel_cleanup(bo, &fence->base, evict, false,
 					new_reg);
 	nouveau_fence_unref(&fence);
+	goto out_unlock;
 
+out_free:
+	/* Not emitted, so not yet a dma_fence to put. */
+	kfree(fence);
 out_unlock:
 	mutex_unlock(&cli->mutex);
 	return ret;

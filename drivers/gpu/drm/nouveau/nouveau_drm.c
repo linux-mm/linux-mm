@@ -594,8 +594,13 @@ nouveau_drm_device_fini(struct nouveau_drm *drm)
 	}
 
 	nouveau_led_fini(dev);
-	nouveau_dmem_fini(drm);
+	/*
+	 * Stop growing device memory, then the fault worker, before the device
+	 * memory goes, as on suspend.
+	 */
+	nouveau_dmem_stop_grow(drm, true);
 	nouveau_svm_fini(drm);
+	nouveau_dmem_fini(drm);
 	nouveau_hwmon_fini(dev);
 	nouveau_debugfs_fini(drm);
 
@@ -961,6 +966,7 @@ nouveau_do_suspend(struct nouveau_drm *drm, bool runtime)
 	struct ttm_resource_manager *man;
 	int ret;
 
+	nouveau_dmem_stop_grow(drm, false);
 	nouveau_svm_suspend(drm);
 	nouveau_dmem_suspend(drm);
 	nouveau_led_suspend(dev);
@@ -969,7 +975,7 @@ nouveau_do_suspend(struct nouveau_drm *drm, bool runtime)
 		NV_DEBUG(drm, "suspending display...\n");
 		ret = nouveau_display_suspend(dev, runtime);
 		if (ret)
-			return ret;
+			goto fail_grow;
 	}
 
 	NV_DEBUG(drm, "evicting buffers...\n");
@@ -1014,6 +1020,8 @@ fail_display:
 		NV_DEBUG(drm, "resuming display...\n");
 		nouveau_display_resume(dev, runtime);
 	}
+fail_grow:
+	nouveau_dmem_start_grow(drm);
 	return ret;
 }
 
