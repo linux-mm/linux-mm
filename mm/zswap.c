@@ -128,6 +128,36 @@ bool zswap_is_enabled(void)
 	return zswap_enabled;
 }
 
+/**
+ * folio_swap_to_device_likely - check if a folio likely goes to the swap device
+ * @folio: folio about to be swapped out
+ *
+ * This is a hint: zswap_store() can still store or reject the folio for
+ * other reasons.
+ *
+ * Context: @folio must be locked. Does not sleep.
+ * Return: true if zswap is disabled, or if writeback is enabled for the
+ * folio's cgroup and the zswap pool is full, the zswap shrinker is enabled,
+ * or memory.zswap.max is 0 for the cgroup or an ancestor.
+ */
+bool folio_swap_to_device_likely(const struct folio *folio)
+{
+	struct mem_cgroup *memcg;
+	bool ret;
+
+	if (!zswap_enabled)
+		return true;
+
+	rcu_read_lock();
+	memcg = folio_memcg(folio);
+	ret = (READ_ONCE(zswap_pool_reached_full) ||
+	       READ_ONCE(zswap_shrinker_enabled) ||
+	       !mem_cgroup_zswap_enabled(memcg)) &&
+	      mem_cgroup_zswap_writeback_enabled(memcg);
+	rcu_read_unlock();
+	return ret;
+}
+
 bool zswap_never_enabled(void)
 {
 	return !static_branch_maybe(CONFIG_ZSWAP_DEFAULT_ON, &zswap_ever_enabled);
