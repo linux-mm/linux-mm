@@ -333,6 +333,13 @@ static int hmm_migrate_sys_to_dev(int fd,
 	return hmm_dmirror_cmd(fd, HMM_DMIRROR_MIGRATE_TO_DEV, buffer, npages);
 }
 
+static int hmm_migrate_on_fault_sys_to_dev(int fd,
+					   struct hmm_buffer *buffer,
+					   unsigned long npages)
+{
+	return hmm_dmirror_cmd(fd, HMM_DMIRROR_MIGRATE_ON_FAULT_TO_DEV, buffer, npages);
+}
+
 static int hmm_migrate_dev_to_sys(int fd,
 				   struct hmm_buffer *buffer,
 				   unsigned long npages)
@@ -934,6 +941,258 @@ TEST_F(hmm, migrate)
 	for (i = 0, ptr = buffer->mirror; i < size / sizeof(*ptr); ++i)
 		ASSERT_EQ(ptr[i], i);
 
+	hmm_buffer_free(buffer);
+}
+
+
+/*
+ * Fault and migrate anonymous memory to device private memory.
+ */
+TEST_F(hmm, migrate_on_fault)
+{
+	struct hmm_buffer *buffer;
+	unsigned long npages;
+	unsigned long size;
+	unsigned long i;
+	unsigned char *m;
+	unsigned char prot;
+	int *ptr;
+	int ret;
+	int val;
+
+	npages = ALIGN(HMM_BUFFER_SIZE, self->page_size) >> self->page_shift;
+	ASSERT_NE(npages, 0);
+	size = npages << self->page_shift;
+
+	buffer = hmm_buffer_alloc(size, size,
+				  PROT_READ | PROT_WRITE,
+				  MAP_PRIVATE | MAP_ANONYMOUS, -1);
+	ASSERT_NE(buffer, NULL);
+
+	/* No THP, which would populate the first two pages too */
+	ret = madvise(buffer->ptr, size, MADV_NOHUGEPAGE);
+	ASSERT_EQ(ret, 0);
+
+	/*
+	 * Initialize buffer in system memory but leave the first two pages
+	 * zero: page 0 stays pte_none and page 1 is mapped to the zero page.
+	 * Both are collected as holes and filled with device memory, without
+	 * being faulted in first.
+	 */
+	i = 2 * self->page_size / sizeof(*ptr);
+	for (ptr = buffer->ptr; i < size / sizeof(*ptr); ++i)
+		ptr[i] = i;
+
+	val = *(int *)(buffer->ptr + self->page_size);
+	ASSERT_EQ(val, 0);
+
+	/* Fault and migrate memory to device. */
+	ret = hmm_migrate_on_fault_sys_to_dev(self->fd, buffer, npages);
+	ASSERT_EQ(ret, 0);
+	ASSERT_EQ(buffer->cpages, npages);
+
+	/* Check what the device read. */
+	for (i = 0, ptr = buffer->mirror; i < 2 * self->page_size / sizeof(*ptr); ++i)
+		ASSERT_EQ(ptr[i], 0);
+	for (; i < size / sizeof(*ptr); ++i)
+		ASSERT_EQ(ptr[i], i);
+
+	/* Check the pages were migrated to this device, not just read. */
+	ret = hmm_dmirror_cmd(self->fd, HMM_DMIRROR_SNAPSHOT, buffer, npages);
+	ASSERT_EQ(ret, 0);
+	ASSERT_EQ(buffer->cpages, npages);
+	prot = hmm_is_coherent_type(variant->device_number) ?
+	       HMM_DMIRROR_PROT_DEV_COHERENT_LOCAL :
+	       HMM_DMIRROR_PROT_DEV_PRIVATE_LOCAL;
+	m = buffer->mirror;
+	for (i = 0; i < npages; ++i)
+		ASSERT_EQ(m[i] & 0xF0, prot);
+
+	hmm_buffer_free(buffer);
+}
+
+/*
+ * Fault for write and migrate anonymous memory that is shared copy-on-write
+ * with a child after fork(): every page needs a write fault first. The faults
+ * run in one pass, so a single call migrates the whole buffer.
+ */
+TEST_F(hmm, migrate_on_fault_cow)
+{
+	struct hmm_buffer *buffer;
+	unsigned long npages;
+	unsigned long size;
+	unsigned long i;
+	unsigned char *m;
+	unsigned char prot;
+	int pipefd[2];
+	char c = 0;
+	pid_t pid;
+	int *ptr;
+	int ret;
+
+	npages = ALIGN(HMM_BUFFER_SIZE, self->page_size) >> self->page_shift;
+	ASSERT_NE(npages, 0);
+	size = npages << self->page_shift;
+
+	buffer = hmm_buffer_alloc(size, size,
+				  PROT_READ | PROT_WRITE,
+				  MAP_PRIVATE | MAP_ANONYMOUS, -1);
+	ASSERT_NE(buffer, NULL);
+
+	/* Keep the copy-on-write sharing per pte */
+	ret = madvise(buffer->ptr, size, MADV_NOHUGEPAGE);
+	ASSERT_EQ(ret, 0);
+
+	for (i = 0, ptr = buffer->ptr; i < size / sizeof(*ptr); ++i)
+		ptr[i] = i;
+
+	ASSERT_EQ(pipe(pipefd), 0);
+	pid = fork();
+	ASSERT_NE(pid, -1);
+	if (pid == 0) {
+		/* EOF, not a hang, if the parent fails before writing */
+		close(pipefd[1]);
+		/* Nor keep the device open after the parent's teardown */
+		close(self->fd);
+		/* Keep the pages shared until the parent has migrated them */
+		if (read(pipefd[0], &c, 1) != 1)
+			_exit(1);
+		/* The child still has its own copy */
+		for (i = 0, ptr = buffer->ptr; i < size / sizeof(*ptr); ++i)
+			if (ptr[i] != i)
+				_exit(2);
+		_exit(0);
+	}
+
+	close(pipefd[0]);
+
+	/* One call breaks the sharing of every page and migrates it */
+	ret = hmm_dmirror_cmd(self->fd, HMM_DMIRROR_MIGRATE_ON_FAULT_WRITE_TO_DEV,
+			      buffer, npages);
+	ASSERT_EQ(ret, 0);
+	ASSERT_EQ(buffer->cpages, npages);
+
+	/* Check what the device read. */
+	for (i = 0, ptr = buffer->mirror; i < size / sizeof(*ptr); ++i)
+		ASSERT_EQ(ptr[i], i);
+
+	/* All of it was migrated to this device, none mapped in place. */
+	ret = hmm_dmirror_cmd(self->fd, HMM_DMIRROR_SNAPSHOT, buffer, npages);
+	ASSERT_EQ(ret, 0);
+	ASSERT_EQ(buffer->cpages, npages);
+	prot = hmm_is_coherent_type(variant->device_number) ?
+	       HMM_DMIRROR_PROT_DEV_COHERENT_LOCAL :
+	       HMM_DMIRROR_PROT_DEV_PRIVATE_LOCAL;
+	m = buffer->mirror;
+	for (i = 0; i < npages; ++i)
+		ASSERT_EQ(m[i] & 0xF0, prot);
+
+	ASSERT_EQ(write(pipefd[1], &c, 1), 1);
+	ASSERT_EQ(waitpid(pid, &ret, 0), pid);
+	ASSERT_EQ(WIFEXITED(ret), 1);
+	ASSERT_EQ(WEXITSTATUS(ret), 0);
+
+	close(pipefd[1]);
+	hmm_buffer_free(buffer);
+}
+
+/*
+ * Fault for write and migrate pages alternating between private ones and ones
+ * shared copy-on-write with a child. As a device would, fault again until it
+ * can write every page: a write migration never moves a page to the device
+ * read-only, which would take the child's page along, and every call makes
+ * progress. A walk faults the shared pages of a pte table before collecting
+ * anything in it; one past collected entries, in an earlier pte table, takes
+ * another call.
+ */
+TEST_F(hmm, migrate_on_fault_cow_mixed)
+{
+	struct hmm_buffer *buffer;
+	unsigned long npages = 8;
+	unsigned long calls;
+	unsigned long nwrite;
+	unsigned long size;
+	unsigned long i;
+	unsigned char *m;
+	unsigned char prot;
+	int pipefd[2];
+	char c = 0;
+	pid_t pid;
+	int *ptr;
+	int ret;
+
+	size = npages << self->page_shift;
+
+	buffer = hmm_buffer_alloc(size, size,
+				  PROT_READ | PROT_WRITE,
+				  MAP_PRIVATE | MAP_ANONYMOUS, -1);
+	ASSERT_NE(buffer, NULL);
+
+	/* Keep the copy-on-write sharing per pte */
+	ret = madvise(buffer->ptr, size, MADV_NOHUGEPAGE);
+	ASSERT_EQ(ret, 0);
+
+	for (i = 0, ptr = buffer->ptr; i < size / sizeof(*ptr); ++i)
+		ptr[i] = i;
+
+	ASSERT_EQ(pipe(pipefd), 0);
+	pid = fork();
+	ASSERT_NE(pid, -1);
+	if (pid == 0) {
+		close(pipefd[1]);	/* see migrate_on_fault_cow */
+		close(self->fd);
+		if (read(pipefd[0], &c, 1) != 1)
+			_exit(1);
+		/* The child still has its own copy */
+		for (i = 0, ptr = buffer->ptr; i < size / sizeof(*ptr); ++i)
+			if (ptr[i] != i)
+				_exit(2);
+		_exit(0);
+	}
+
+	close(pipefd[0]);
+
+	/* The parent's even pages are private again, the odd ones stay shared */
+	for (i = 0; i < npages; i += 2) {
+		ptr = (int *)((char *)buffer->ptr + (i << self->page_shift));
+		*ptr = (i << self->page_shift) / sizeof(*ptr);
+	}
+
+	prot = hmm_is_coherent_type(variant->device_number) ?
+	       HMM_DMIRROR_PROT_DEV_COHERENT_LOCAL :
+	       HMM_DMIRROR_PROT_DEV_PRIVATE_LOCAL;
+
+	for (calls = 0, nwrite = 0; nwrite < npages && calls < npages; calls++) {
+		ret = hmm_dmirror_cmd(self->fd,
+				      HMM_DMIRROR_MIGRATE_ON_FAULT_WRITE_TO_DEV,
+				      buffer, npages);
+		ASSERT_EQ(ret, 0);
+		for (i = 0, ptr = buffer->mirror; i < size / sizeof(*ptr); ++i)
+			ASSERT_EQ(ptr[i], i);
+
+		ret = hmm_dmirror_cmd(self->fd, HMM_DMIRROR_SNAPSHOT, buffer,
+				      npages);
+		ASSERT_EQ(ret, 0);
+		for (i = 0, nwrite = 0, m = buffer->mirror; i < npages; ++i) {
+			if (m[i] & HMM_DMIRROR_PROT_WRITE)
+				nwrite++;
+			else
+				/* Not writable: then not on the device either */
+				ASSERT_NE(m[i] & 0xF0, prot);
+		}
+	}
+	ASSERT_EQ(nwrite, npages);
+
+	/* All of it ended up on this device */
+	for (i = 0, m = buffer->mirror; i < npages; ++i)
+		ASSERT_EQ(m[i] & 0xF0, prot);
+
+	ASSERT_EQ(write(pipefd[1], &c, 1), 1);
+	ASSERT_EQ(waitpid(pid, &ret, 0), pid);
+	ASSERT_EQ(WIFEXITED(ret), 1);
+	ASSERT_EQ(WEXITSTATUS(ret), 0);
+
+	close(pipefd[1]);
 	hmm_buffer_free(buffer);
 }
 
