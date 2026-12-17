@@ -1089,7 +1089,9 @@ static void migrate_vma_insert_page(struct migrate_vma *migrate,
 	if (pte_present(orig_pte)) {
 		unsigned long pfn = pte_pfn(orig_pte);
 
-		if (!is_zero_pfn(pfn))
+		/* A zero page may have become uffd protected meanwhile */
+		if (!is_zero_pfn(pfn) ||
+		    (userfaultfd_protected(vma) && pte_uffd(orig_pte)))
 			goto unlock_abort;
 		flush = true;
 	} else if (!pte_none(orig_pte))
