@@ -1863,8 +1863,10 @@ retry:
 			return r;
 		}
 
-		r = hmm_vma_handle_migrate_prepare(walk, pmdp, ptep, addr, hmm_pfns,
-						   &hmm_vma_walk->unmapped);
+		/* Only a collecting walk prepares the entry for migration */
+		r = minfo ? hmm_vma_handle_migrate_prepare(walk, pmdp, ptep, addr,
+							   hmm_pfns,
+							   &hmm_vma_walk->unmapped) : 0;
 		if (r == HMM_MIGRATE_REWALK || r == HMM_MIGRATE_SKIP) {
 			HMM_ASSERT_UNLOCKED(hmm_vma_walk);
 			/*
@@ -2172,6 +2174,10 @@ static int hmm_range_fault_locked(struct hmm_range *range, bool *locked)
 
 	mmap_assert_locked(mm);
 
+	/* Already invalidated: nothing is walked, cleared or released */
+	if (range->notifier &&
+	    mmu_interval_check_retry(range->notifier, range->notifier_seq))
+		return -EBUSY;
 	/*
 	 * Migration takes its requests only from default_flags, so the input
 	 * pfns carry nothing. Clear them before the walk, so that collected
@@ -2311,17 +2317,56 @@ static int hmm_range_fault_locked(struct hmm_range *range, bool *locked)
  * the notifier may run meanwhile, or the migration uses a notifier of its
  * own (see Documentation/mm/hmm.rst).
  *
- * On any error, including -EBUSY, nothing stays collected, so the caller
- * doesn't call migrate_hmm_range_setup(). A migrating call clears
- * range->hmm_pfns before the walk and does not resume a previous attempt.
+ * On any error, including -EBUSY, nothing stays collected (the migration
+ * entries are restored and the folios released), so the caller doesn't
+ * call migrate_hmm_range_setup(). A migrating call clears range->hmm_pfns
+ * before the walk and does not resume a previous attempt.
  *
  * This is similar to get_user_pages(), except that it can read the page tables
  * without mutating them (ie causing faults).
  *
  * The mmap lock must be held by the caller and will remain held on return.
  * New users should prefer hmm_range_fault_unlocked_timeout() unless they
- * specifically need to keep the mmap lock held across the call. This helper
- * cannot support VMAs whose fault handlers need to drop the mmap lock.
+ * specifically need to keep the mmap lock held across the call like while
+ * migrating. This helper cannot support VMAs whose fault handlers need to
+ * drop the mmap lock.
+ *
+ * If want to do migration after faulting, call hmm_range_fault() with
+ * range.default_flags of HMM_PFN_REQ_MIGRATE, and optionally
+ * HMM_PFN_REQ_FAULT|HMM_PFN_REQ_WRITE, and initialize range->migrate field.
+ * range->migrate->vma will be populated during the call,
+ * and must be stable across the whole migrate process, which is
+ * why mmap_lock must be held around this call.
+ *
+ * When HMM_PFN_REQ_MIGRATE is set, migration collection may be partial on
+ * return and the caller takes responsibility for completing or aborting it.
+ * Collection is then best effort: a folio that can't be locked is left as
+ * reported, as is a large folio that can't be split. Entries under another
+ * migration
+ * are not waited for, as that could deadlock: they are reported as 0 (not
+ * valid) and not collected. Once folios have been collected nothing more is
+ * faulted, as a fault can run another driver's migrate_to_ram() that may
+ * wait for them: such entries are left as reported, while an entry that
+ * can't be faulted in at all still fails with -EFAULT. So before collecting
+ * anything in a pte table, the walk faults what that table needs further on
+ * first. Empty entries and the
+ * zero page of an anonymous vma are collected as holes without faulting,
+ * except in a vma registered for userfaultfd missing faults or for a write
+ * to a read-only vma. Faulting is refused (-EINVAL) when @range->migrate has
+ * a fault_page. Callers check HMM_PFN_VALID and HMM_PFN_MIGRATE per entry.
+ *
+ * Other tasks' faults on collected pages wait until the migration is
+ * finalized, so until migrate_vma_finalize() the caller must not take a lock
+ * that such a faulting task may hold.
+ *
+ * On success, the caller calls migrate_hmm_range_setup() and then either
+ * completes the migration (prepare destination pages, migrate_vma_pages(),
+ * update device mappings as needed, migrate_vma_finalize()) or aborts it
+ * (migrate_vma_pages() with no valid destination entries, then
+ * migrate_vma_finalize()).
+ *
+ * The mmap read lock must remain held until the migration has either been
+ * completed or aborted.
  */
 int hmm_range_fault(struct hmm_range *range)
 {

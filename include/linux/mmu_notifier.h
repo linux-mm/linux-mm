@@ -39,9 +39,12 @@ struct mmu_interval_notifier;
  * @MMU_NOTIFY_RELEASE: used during mmu_interval_notifier invalidate to signal
  * that the mm refcount is zero and the range is no longer accessible.
  *
- * @MMU_NOTIFY_MIGRATE: used during migrate_vma_collect() invalidate to signal
+ * @MMU_NOTIFY_MIGRATE: used during migration collection (migrate_vma_setup(),
+ * or hmm_range_fault() with HMM_PFN_REQ_MIGRATE) invalidate to signal
  * a device driver to possibly ignore the invalidation if the
- * owner field matches the driver's device private pgmap owner.
+ * owner field matches the driver's device private pgmap owner. A driver
+ * collecting through hmm_range_fault() with its own notifier must ignore the
+ * invalidation of its own migration (see hmm_range_fault()).
  *
  * @MMU_NOTIFY_EXCLUSIVE: conversion of a page table entry to device-exclusive.
  * The owner is initialized to the value provided by the caller of
