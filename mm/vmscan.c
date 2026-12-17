@@ -3844,6 +3844,80 @@ static bool get_next_vma(unsigned long mask, unsigned long size,
 	return true;
 }
 
+/*
+ * PTE level variant of get_next_vma() that keeps the PTE lock, so the table
+ * needs no remap. The PTE lock pins the tables, so skipped VMAs are not kept
+ * locked, and the VMA lock is only tried, so it cannot deadlock against a writer.
+ *
+ * trylock_next_vma() runs in the RCU read side critical section of
+ * pte_offset_map(), which stays held, along with the PTE lock.
+ *
+ * @rvmi is only valid within the RCU read side critical section of
+ * pte_offset_map(). On success, it is left at the VMA handed off to, where the
+ * next call continues.
+ *
+ * Return false if nothing is left, or if the address space changed under the
+ * lookup. In the latter case, the rest of the table is not walked this time,
+ * as for a VMA that cannot be locked.
+ */
+static bool get_next_vma_rcu(struct mm_walk *args, struct vma_rcu_iter *rvmi,
+			     unsigned long *vm_start, unsigned long *vm_end)
+{
+	struct lru_gen_mm_walk *walk = args->private;
+	unsigned long start = *vm_end;
+	unsigned long end = (*vm_start | ~PMD_MASK) + 1;
+	struct vm_area_struct *vma;
+
+	VM_WARN_ON_ONCE(walk->locked_vma != args->vma);
+
+	/*
+	 * Nothing is left in this PTE table, or this is the last table in the
+	 * address space and end wrapped to 0, which means no limit below. No
+	 * user memory lies in that table.
+	 */
+	if (!end || start >= end)
+		return false;
+
+	for (;;) {
+		vma = trylock_next_vma(rvmi, start);
+		if (IS_ERR(vma)) {
+			if (PTR_ERR(vma) == -EAGAIN)
+				return false;
+
+			/* skip a VMA which cannot be locked */
+			start = vma_rcu_iter_last_end(rvmi);
+			if (start >= end)
+				return false;
+			continue;
+		}
+
+		if (!vma)
+			return false;
+
+		if (vma->vm_start >= end) {
+			vma_end_read(vma);
+			return false;
+		}
+
+		if (!should_skip_vma(vma, walk))
+			break;
+
+		start = vma->vm_end;
+		vma_end_read(vma);
+		if (start >= end)
+			return false;
+	}
+
+	vma_end_read(walk->locked_vma);
+	walk->locked_vma = vma;
+	args->vma = vma;
+
+	*vm_start = max(start, vma->vm_start);
+	*vm_end = min(end - 1, vma->vm_end - 1) + 1;
+
+	return true;
+}
+
 static unsigned long get_pte_pfn(pte_t pte, struct vm_area_struct *vma, unsigned long addr,
 				 struct pglist_data *pgdat)
 {
@@ -3961,8 +4035,9 @@ static bool walk_pte_range(pmd_t *pmd, unsigned long start, unsigned long end,
 	struct pglist_data *pgdat = lruvec_pgdat(walk->lruvec);
 	unsigned int nr;
 	pmd_t pmdval;
+	struct vma_rcu_iter rvmi;
+	struct vma_iterator vmi;
 
-remap:
 	pte = pte_offset_map_rw_nolock(args->mm, pmd, start & PMD_MASK, &pmdval, &ptl);
 	if (!pte)
 		return false;
@@ -3977,7 +4052,11 @@ remap:
 		return false;
 	}
 
+	/* only valid in the RCU read side critical section of pte_offset_map() */
+	vma_rcu_iter_init(&rvmi, args->mm, &vmi, end);
+
 	lazy_mmu_mode_enable();
+restart:
 	for (i = pte_index(start), addr = start; addr != end; i += nr, addr += nr * PAGE_SIZE) {
 		unsigned long pfn;
 		struct folio *folio;
@@ -4025,16 +4104,11 @@ remap:
 	walk_update_folio(walk, args->vma, walk->lruvec, last, dirty);
 	last = NULL;
 
+	if (i < PTRS_PER_PTE && get_next_vma_rcu(args, &rvmi, &start, &end))
+		goto restart;
+
 	lazy_mmu_mode_disable();
 	pte_unmap_unlock(pte, ptl);
-
-	/*
-	 * Hand the VMA lock off to the next VMA in this PTE table. The table
-	 * may be retracted while the PTE lock is not held: map it again.
-	 */
-	if (i < PTRS_PER_PTE &&
-	    get_next_vma(PMD_MASK, PAGE_SIZE, args, &start, &end))
-		goto remap;
 
 	return suitable_to_scan(total, young);
 }
