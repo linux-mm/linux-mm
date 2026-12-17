@@ -938,6 +938,65 @@ TEST_F(hmm, migrate)
 }
 
 /*
+ * A second open of the device is a second mirror. After reading device
+ * private pages migrated by the first one, it must not keep their backing
+ * pages once the CPU faults the pages back: it has to fault them again.
+ */
+TEST_F(hmm, migrate_second_fd)
+{
+	struct hmm_buffer *buffer;
+	unsigned long npages;
+	unsigned long size;
+	unsigned long i;
+	int *ptr;
+	int fd2;
+	int ret;
+
+	if (hmm_is_coherent_type(variant->device_number))
+		SKIP(return, "CPU accesses don't migrate device coherent pages back");
+
+	npages = 4;
+	size = npages << self->page_shift;
+
+	buffer = hmm_buffer_alloc(size, size,
+				  PROT_READ | PROT_WRITE,
+				  MAP_PRIVATE | MAP_ANONYMOUS, -1);
+	ASSERT_NE(buffer, NULL);
+
+	for (i = 0, ptr = buffer->ptr; i < size / sizeof(*ptr); ++i)
+		ptr[i] = i;
+
+	/* Migrate to device memory through the first mirror. */
+	ret = hmm_migrate_sys_to_dev(self->fd, buffer, npages);
+	ASSERT_EQ(ret, 0);
+	ASSERT_EQ(buffer->cpages, npages);
+
+	/* Read the device private pages through a second mirror. */
+	fd2 = hmm_open(variant->device_number);
+	ASSERT_GE(fd2, 0);
+	ret = hmm_dmirror_cmd(fd2, HMM_DMIRROR_READ, buffer, npages);
+	ASSERT_EQ(ret, 0);
+	ASSERT_EQ(buffer->cpages, npages);
+	for (i = 0, ptr = buffer->mirror; i < size / sizeof(*ptr); ++i)
+		ASSERT_EQ(ptr[i], i);
+
+	/* Fault the pages back to system memory and change them. */
+	for (i = 0, ptr = buffer->ptr; i < size / sizeof(*ptr); ++i)
+		ptr[i] = -i;
+
+	/* The second mirror must fault again and see the new data. */
+	ret = hmm_dmirror_cmd(fd2, HMM_DMIRROR_READ, buffer, npages);
+	ASSERT_EQ(ret, 0);
+	ASSERT_EQ(buffer->cpages, npages);
+	ASSERT_EQ(buffer->faults, 1);
+	for (i = 0, ptr = buffer->mirror; i < size / sizeof(*ptr); ++i)
+		ASSERT_EQ(ptr[i], -i);
+
+	ASSERT_EQ(close(fd2), 0);
+	hmm_buffer_free(buffer);
+}
+
+/*
  * Migrate private file memory to device private memory.
  */
 TEST_F(hmm, migrate_file_private)
