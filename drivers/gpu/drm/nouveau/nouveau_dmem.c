@@ -95,8 +95,8 @@ struct nouveau_dmem_dma_info {
 };
 
 /*
- * The fence for the copy is emitted after the lock is dropped, by
- * nouveau_fence_new(): a TTM move queued in between only delays it.
+ * Queues a copy under the lock. migrate_to_ram() holds the lock across its
+ * copy and the fence emit instead, as TTM does (nouveau_dmem_copy_folio()).
  */
 static int nouveau_dmem_copy(struct nouveau_drm *drm, u64 npages,
 			     enum nouveau_aper dst_aper, u64 dst_addr,
@@ -181,13 +181,73 @@ static void nouveau_dmem_fence_done(struct nouveau_fence **fence)
 	}
 }
 
-static int nouveau_dmem_copy_folio(struct nouveau_drm *drm,
-				   struct folio *sfolio, struct folio *dfolio,
-				   struct nouveau_dmem_dma_info *dma_info)
+/*
+ * Wait for the copy fence, interrupt driven, up to the fence's own timeout,
+ * and confirm the copy: a fence signaled with an error, as a channel kill
+ * does to its pending fences, doesn't confirm it.
+ *
+ * Returns 0 on completion, -EBUSY on timeout, -EIO if the fence signaled
+ * with an error. Consumes the fence reference.
+ */
+static int nouveau_dmem_fence_confirm(struct nouveau_fence **fence)
+{
+	int ret = nouveau_fence_wait(*fence, true, false);
+
+	if (!ret && dma_fence_get_status(&(*fence)->base) < 0)
+		ret = -EIO;
+	nouveau_fence_unref(fence);
+
+	return ret;
+}
+
+/*
+ * The copy could not be confirmed (no fence, timeout, or a fence signaled with
+ * an error): don't migrate, so finalize restores the original ptes and the
+ * source stays valid. The copy engine may still be writing the destination,
+ * and there is no telling when it stops, so keep the destination folios: take
+ * them out of dst[], so that migrate_vma_pages() doesn't migrate those entries
+ * and finalize doesn't free them, and keep their allocation reference. The
+ * caller skips the DMA unmap. Only the destination is written by the copy;
+ * the source is restored and stays in use.
+ *
+ * This is rare: the copy didn't complete within the deadline. Leaking is the
+ * safe choice then: the engine may still write the destination, and no
+ * completion signal can be relied on to free it (a channel teardown signals
+ * pending fences without an error, so a fence callback can't tell a completed
+ * copy). The leaked destination stays allocated with its DMA mapping. A fence
+ * that can't be emitted (a killed channel, or no ring space for a second)
+ * leaves the copy unconfirmed too. A copy that times out, or whose fence
+ * can't be emitted, can be aborted again on a later fault, each time leaking
+ * its destination; a GPU in that state needs a reset anyway.
+ *
+ * The leak is just a safety net in experimental code not meant for
+ * production. Even as such, with lots of testing, it has never been hit. If
+ * it ever becomes a problem, a later fix will be made, if feasible on this
+ * hardware.
+ */
+static void nouveau_dmem_migrate_abort(struct nouveau_drm *drm,
+				       struct migrate_vma *args)
+{
+	unsigned long i;
+
+	for (i = 0; i < args->npages; i++) {
+		struct page *dpage = migrate_pfn_to_page(args->dst[i]);
+
+		if (dpage) {
+			folio_unlock(page_folio(dpage));
+			args->dst[i] = 0;
+		}
+	}
+	NV_ERROR_ONCE(drm, "svm: copy not confirmed, migration aborted\n");
+}
+
+
+/* Locks the destination and maps it for the copy, before the copy lock */
+static int nouveau_dmem_map_folio(struct nouveau_drm *drm, struct folio *dfolio,
+				  struct nouveau_dmem_dma_info *dma_info)
 {
 	struct device *dev = drm->dev->dev;
 	struct page *dpage = folio_page(dfolio, 0);
-	struct page *spage = folio_page(sfolio, 0);
 
 	folio_lock(dfolio);
 
@@ -196,28 +256,37 @@ static int nouveau_dmem_copy_folio(struct nouveau_drm *drm,
 	dma_info->size = page_size(dpage);
 	if (dma_mapping_error(dev, dma_info->dma_addr))
 		return -EIO;
-
-	if (nouveau_dmem_copy(drm, folio_nr_pages(sfolio),
-			      NOUVEAU_APER_HOST, dma_info->dma_addr,
-			      NOUVEAU_APER_VRAM,
-			      nouveau_dmem_page_addr(spage))) {
-		dma_unmap_page(dev, dma_info->dma_addr, page_size(dpage),
-					DMA_BIDIRECTIONAL);
-		return -EIO;
-	}
-
 	return 0;
+}
+
+/*
+ * Queues the copy into a destination mapped by nouveau_dmem_map_folio(), with
+ * drm->ttm.chan_lock held. migrate_to_ram() keeps the lock across the copy and
+ * its fence, and unmaps the destination if this fails; teardown eviction
+ * emits its fence later, as before.
+ */
+static int nouveau_dmem_copy_folio(struct nouveau_drm *drm,
+				   struct folio *sfolio,
+				   struct nouveau_dmem_dma_info *dma_info)
+{
+	struct page *spage = folio_page(sfolio, 0);
+
+	return drm->dmem->migrate.copy_func(drm, folio_nr_pages(sfolio),
+					    NOUVEAU_APER_HOST,
+					    dma_info->dma_addr,
+					    NOUVEAU_APER_VRAM,
+					    nouveau_dmem_page_addr(spage));
 }
 
 static vm_fault_t nouveau_dmem_migrate_to_ram(struct vm_fault *vmf)
 {
 	struct nouveau_drm *drm = page_to_drm(vmf->page);
 	struct nouveau_dmem *dmem = drm->dmem;
-	struct nouveau_fence *fence;
+	struct nouveau_fence *fence = NULL;
 	struct nouveau_svmm *svmm;
 	struct page *dpage;
 	vm_fault_t ret = 0;
-	int err;
+	int err, fret = 0;
 	struct migrate_vma args = {
 		.vma		= vmf->vma,
 		.pgmap_owner	= drm->dev,
@@ -262,10 +331,24 @@ static vm_fault_t nouveau_dmem_migrate_to_ram(struct vm_fault *vmf)
 	 * than just one page on CPU fault. When such fault happens it is very
 	 * likely that more surrounding page will CPU fault too.
 	 */
-	if (migrate_vma_setup(&args) < 0)
-		return VM_FAULT_SIGBUS;
+	if (migrate_vma_setup(&args) < 0) {
+		ret = VM_FAULT_SIGBUS;
+		goto err;
+	}
 	if (!args.cpages)
-		return 0;
+		goto done;
+
+	/* Don't queue a copy on a dead channel: it could only be aborted */
+	if (atomic_read(&dmem->migrate.chan->killed)) {
+		ret = VM_FAULT_SIGBUS;
+		goto done;
+	}
+
+	/* Allocated before the copy is queued: no allocation can fail after */
+	if (nouveau_fence_create(&fence, dmem->migrate.chan)) {
+		ret = VM_FAULT_OOM;
+		goto done;
+	}
 
 	if (order)
 		dpage = folio_page(vma_alloc_folio(GFP_HIGHUSER | __GFP_ZERO,
@@ -274,6 +357,7 @@ static vm_fault_t nouveau_dmem_migrate_to_ram(struct vm_fault *vmf)
 		dpage = alloc_page_vma(GFP_HIGHUSER | __GFP_ZERO, vmf->vma,
 					vmf->address);
 	if (!dpage) {
+		kfree(fence);	/* not emitted: not yet a dma_fence */
 		ret = VM_FAULT_OOM;
 		goto done;
 	}
@@ -286,18 +370,52 @@ static vm_fault_t nouveau_dmem_migrate_to_ram(struct vm_fault *vmf)
 	svmm = folio_zone_device_data(sfolio);
 	mutex_lock(&svmm->mutex);
 	nouveau_svmm_invalidate(svmm, args.start, args.end);
-	err = nouveau_dmem_copy_folio(drm, sfolio, dfolio, &dma_info);
+	err = nouveau_dmem_map_folio(drm, dfolio, &dma_info);
+	if (!err) {
+		/* Held across copy and fence: nothing is pushed in between */
+		mutex_lock(&drm->ttm.chan_lock);
+		/* Killed meanwhile: checked again under the lock */
+		err = atomic_read(&dmem->migrate.chan->killed) ? -EIO :
+		      nouveau_dmem_copy_folio(drm, sfolio, &dma_info);
+		if (err) {
+			mutex_unlock(&drm->ttm.chan_lock);
+			dma_unmap_page(drm->dev->dev, dma_info.dma_addr,
+				       dma_info.size, DMA_BIDIRECTIONAL);
+		}
+	}
 	mutex_unlock(&svmm->mutex);
 	if (err) {
+		kfree(fence);	/* not emitted */
+		/*
+		 * Nothing was copied: free the destination, so that finalize
+		 * restores the device private pte instead of mapping it.
+		 */
+		folio_unlock(dfolio);
+		args.dst[0] = 0;
+		folio_put(dfolio);
 		ret = VM_FAULT_SIGBUS;
 		goto done;
 	}
 
-	nouveau_fence_new(&fence, dmem->migrate.chan);
+	/*
+	 * Commit the migration only once the copy is confirmed. Without a
+	 * fence the copy can't be confirmed: treat it as failed.
+	 */
+	fret = nouveau_fence_emit(fence);
+	mutex_unlock(&drm->ttm.chan_lock);
+	if (fret)
+		nouveau_fence_unref(&fence);
+	if (!fret)
+		fret = nouveau_dmem_fence_confirm(&fence);
+	if (fret) {
+		/* finalize restores the device private pte, data intact */
+		nouveau_dmem_migrate_abort(drm, &args);
+		ret = VM_FAULT_SIGBUS;
+	} else {
+		dma_unmap_page(drm->dev->dev, dma_info.dma_addr, dma_info.size,
+			       DMA_BIDIRECTIONAL);
+	}
 	migrate_vma_pages(&args);
-	nouveau_dmem_fence_done(&fence);
-	dma_unmap_page(drm->dev->dev, dma_info.dma_addr, dma_info.size,
-				DMA_BIDIRECTIONAL);
 done:
 	migrate_vma_finalize(&args);
 err:
@@ -550,10 +668,15 @@ nouveau_dmem_evict_chunk(struct nouveau_dmem_chunk *chunk)
 			}
 
 			dst_pfns[i] = migrate_pfn(page_to_pfn(dpage));
+			if (nouveau_dmem_map_folio(chunk->drm,
+						   page_folio(dpage),
+						   &dma_info[i]))
+				continue;
+			mutex_lock(&chunk->drm->ttm.chan_lock);
 			nouveau_dmem_copy_folio(chunk->drm,
 				page_folio(migrate_pfn_to_page(src_pfns[i])),
-				page_folio(dpage),
 				&dma_info[i]);
+			mutex_unlock(&chunk->drm->ttm.chan_lock);
 		}
 	}
 
