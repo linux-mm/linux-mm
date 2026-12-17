@@ -28,7 +28,238 @@
 #include <linux/rwsem.h>
 #include <linux/atomic.h>
 #include <linux/hung_task.h>
+#include <linux/jump_label.h>
+#include <linux/mutex.h>
 #include <trace/events/lock.h>
+
+#ifdef CONFIG_RWSEM_SCHED_BOOST
+static DEFINE_STATIC_KEY_TRUE(rwsem_boost_key);
+/*
+ * Sticky key: stays disabled if booted with rwsem_sched_boost=0 until
+ * rwsem_boost_set(true) enables it, so unlock and scheduler fastpaths
+ * avoid loading task_struct.rwsem_boost when disabled at boot, while a
+ * runtime rwsem_boost_set(false) still drains existing slots.
+ */
+DEFINE_STATIC_KEY_TRUE(rwsem_boost_used_key);
+static DEFINE_MUTEX(rwsem_boost_lock);
+
+static bool __rwsem_boost_set(bool enable)
+{
+	bool was_enabled = static_key_enabled(&rwsem_boost_key);
+
+	if (enable) {
+		static_branch_enable(&rwsem_boost_used_key);
+		static_branch_enable(&rwsem_boost_key);
+	} else {
+		static_branch_disable(&rwsem_boost_key);
+	}
+	return was_enabled;
+}
+
+/**
+ * rwsem_boost_set - Enable or disable rwsem holder boosting
+ * @enable: track held rwsems and publish waiter priorities if true
+ *
+ * Sleepable context only; serialized internally.
+ *
+ * Return: the previous state.
+ */
+bool rwsem_boost_set(bool enable)
+{
+	guard(mutex)(&rwsem_boost_lock);
+	return __rwsem_boost_set(enable);
+}
+
+static int __init rwsem_boost_cmdline(char *str)
+{
+	bool enable;
+
+	if (kstrtobool(str, &enable) != 0)
+		return 0;
+	__rwsem_boost_set(enable);
+	if (!enable && current->rwsem_boost.nr_held == 0)
+		static_branch_disable(&rwsem_boost_used_key);
+	return 1;
+}
+__setup("rwsem_sched_boost=", rwsem_boost_cmdline);
+
+static inline void __rwsem_boost_track(struct rw_semaphore *sem)
+{
+	struct rwsem_sched_boost *b = &current->rwsem_boost;
+	int i;
+
+	/* rwsems do not recurse; a recursive trylock takes a slot. */
+	for (i = 0; i < RWSEM_SCHED_BOOST_SLOTS; i++) {
+		if (!b->held[i]) {
+			WRITE_ONCE(b->held[i], sem);
+			WRITE_ONCE(b->nr_held, b->nr_held + 1);
+			return;
+		}
+	}
+}
+
+/*
+ * Record @sem in a free held[] slot so the scheduler can find the
+ * holders of a contended rwsem.  Blocking acquisitions call this
+ * directly: might_sleep() guarantees task context.
+ */
+static inline void rwsem_boost_track(struct rw_semaphore *sem)
+{
+	if (!static_branch_likely(&rwsem_boost_key))
+		return;
+	__rwsem_boost_track(sem);
+}
+
+/*
+ * Trylocks can run in IRQ context or with IRQs disabled, e.g. BPF
+ * helpers that defer the unlock to irq_work and release the lock
+ * with up_read_non_owner().  Leave those untracked.  Check the static
+ * branch first so rwsem_sched_boost=0 avoids reading IRQ flags.
+ */
+static inline void rwsem_boost_track_trylock(struct rw_semaphore *sem)
+{
+	if (!static_branch_likely(&rwsem_boost_key))
+		return;
+	if (unlikely(!in_task()))
+		return;
+	if (unlikely(irqs_disabled()))
+		return;
+	__rwsem_boost_track(sem);
+}
+
+/*
+ * Clear @sem from held[] before sem->count is released, so that once
+ * another task can acquire or free @sem, scheduler inspection no
+ * longer finds it.  Unlike tracking, ignore rwsem_boost_key and
+ * irqs_disabled() so no slot outlives its lock; an acquire that was
+ * not tracked can only end tracking early (losing boost).  Unlock
+ * paths drop the boost themselves after the wakeup when a slot was
+ * cleared; rwsem_boost_untrack() does both for handoff callers.
+ *
+ * Return the cleared slot index, or -1 if @sem was not tracked.
+ */
+static inline int __rwsem_boost_untrack(struct rw_semaphore *sem)
+{
+	struct rwsem_sched_boost *b;
+	u8 nr;
+	int i;
+
+	if (!static_branch_likely(&rwsem_boost_used_key))
+		return -1;
+
+	b = &current->rwsem_boost;
+	nr = b->nr_held;
+	if (nr == 0)
+		return -1;
+	/* IRQ/softirq unlocks pair with untracked trylocks. */
+	if (unlikely(!in_task()))
+		return -1;
+
+	for (i = 0; i < RWSEM_SCHED_BOOST_SLOTS; i++) {
+		if (b->held[i] == sem) {
+			WRITE_ONCE(b->held[i], NULL);
+			WRITE_ONCE(b->nr_held, nr - 1);
+			return i;
+		}
+	}
+	return -1;
+}
+
+static inline void rwsem_boost_maybe_drop_slot(int slot)
+{
+	struct rwsem_sched_boost *b;
+	u8 bslot;
+
+	if (slot < 0)
+		return;
+	if (!static_branch_likely(&rwsem_boost_used_key))
+		return;
+	b = &current->rwsem_boost;
+	if (likely(READ_ONCE(b->prio) == MAX_PRIO))
+		return;
+	/*
+	 * Skip unrelated inner unlocks while the boosting slot still
+	 * holds its rwsem, avoiding a bounce on the outer sem->count.
+	 */
+	bslot = READ_ONCE(b->boost_slot);
+	if (bslot < RWSEM_SCHED_BOOST_SLOTS && bslot != slot &&
+	    b->held[bslot])
+		return;
+	if (likely(in_task()))
+		rwsem_boost_drop();
+}
+
+static inline void rwsem_boost_maybe_drop_sem(struct rw_semaphore *sem)
+{
+	struct rwsem_sched_boost *b;
+	u8 bslot;
+
+	if (!static_branch_likely(&rwsem_boost_used_key))
+		return;
+	b = &current->rwsem_boost;
+	if (likely(READ_ONCE(b->prio) == MAX_PRIO))
+		return;
+	bslot = READ_ONCE(b->boost_slot);
+	if (bslot < RWSEM_SCHED_BOOST_SLOTS && b->held[bslot] != sem &&
+	    b->held[bslot])
+		return;
+	if (likely(in_task()))
+		rwsem_boost_drop();
+}
+
+/**
+ * rwsem_boost_track_owned - Track an already-held @sem in current
+ * @sem: rwsem whose ownership current is claiming
+ *
+ * Internal helper for rwsem_own_read().  Task context only.
+ */
+void rwsem_boost_track_owned(struct rw_semaphore *sem)
+{
+	preempt_disable();
+	rwsem_boost_track(sem);
+	preempt_enable();
+}
+EXPORT_SYMBOL_GPL(rwsem_boost_track_owned);
+
+/**
+ * rwsem_boost_untrack - Stop tracking @sem as held by current
+ * @sem: rwsem that current holds
+ *
+ * Internal helper for rwsem_disown_read() and down_read_non_owner().
+ * Drops any boost that @sem gave current.  Task context only.
+ */
+void rwsem_boost_untrack(struct rw_semaphore *sem)
+{
+	int slot;
+
+	preempt_disable();
+	slot = __rwsem_boost_untrack(sem);
+	preempt_enable();
+	rwsem_boost_maybe_drop_slot(slot);
+}
+EXPORT_SYMBOL_GPL(rwsem_boost_untrack);
+#else
+static inline void rwsem_boost_track(struct rw_semaphore *sem)
+{
+}
+
+static inline void rwsem_boost_track_trylock(struct rw_semaphore *sem)
+{
+}
+
+static inline int __rwsem_boost_untrack(struct rw_semaphore *sem)
+{
+	return -1;
+}
+
+static inline void rwsem_boost_maybe_drop_slot(int slot)
+{
+}
+
+static inline void rwsem_boost_maybe_drop_sem(struct rw_semaphore *sem)
+{
+}
+#endif
 
 #ifndef CONFIG_PREEMPT_RT
 #include "lock_events.h"
@@ -98,6 +329,13 @@
  * Bits 8-30 - 23-bit reader count
  * Bit  31   - read fail bit
  *
+ * With CONFIG_RWSEM_SCHED_BOOST, bits 3-8 hold the priority of the
+ * most urgent waiter (see rwsem_top_waiter_prio()) and the reader
+ * count starts at bit 9: 54 bits on 64-bit, 22 bits on 32-bit.  Like
+ * the handoff bit, the priority bits only change with wait_lock held.
+ * They are non-zero only while the waiters present bit is set and are
+ * cleared by the same atomic operation.
+ *
  * It is not likely that the most significant bit (read fail bit) will ever
  * be set. This guard bit is still checked anyway in the down_read() fastpath
  * just in case we need to use up more of the reader bits for other purpose
@@ -120,13 +358,25 @@
 #define RWSEM_FLAG_HANDOFF	(1UL << 2)
 #define RWSEM_FLAG_READFAIL	(1UL << (BITS_PER_LONG - 1))
 
+#ifdef CONFIG_RWSEM_SCHED_BOOST
+#define RWSEM_READER_SHIFT	(RWSEM_BOOST_PRIO_SHIFT + RWSEM_BOOST_PRIO_BITS)
+#else
+#define RWSEM_BOOST_PRIO_MASK	0UL
 #define RWSEM_READER_SHIFT	8
+#endif
 #define RWSEM_READER_BIAS	(1UL << RWSEM_READER_SHIFT)
 #define RWSEM_READER_MASK	(~(RWSEM_READER_BIAS - 1))
 #define RWSEM_WRITER_MASK	RWSEM_WRITER_LOCKED
 #define RWSEM_LOCK_MASK		(RWSEM_WRITER_MASK|RWSEM_READER_MASK)
 #define RWSEM_READ_FAILED_MASK	(RWSEM_WRITER_MASK|RWSEM_FLAG_WAITERS|\
 				 RWSEM_FLAG_HANDOFF|RWSEM_FLAG_READFAIL)
+
+#ifdef CONFIG_RWSEM_SCHED_BOOST
+static_assert(NICE_WIDTH < (1UL << RWSEM_BOOST_PRIO_BITS));
+static_assert((RWSEM_BOOST_PRIO_MASK &
+	       (RWSEM_WRITER_LOCKED | RWSEM_FLAG_WAITERS |
+		RWSEM_FLAG_HANDOFF | RWSEM_READER_MASK)) == 0);
+#endif
 
 /*
  * All writes to owner are protected by WRITE_ONCE() to make sure that
@@ -255,6 +505,7 @@ static inline bool rwsem_read_trylock(struct rw_semaphore *sem, long *cntp)
 
 	if (!(*cntp & RWSEM_READ_FAILED_MASK)) {
 		rwsem_set_reader_owned(sem);
+		rwsem_boost_track(sem);
 		return true;
 	}
 
@@ -339,6 +590,10 @@ struct rwsem_waiter {
 	struct list_head list;
 	struct task_struct *task;
 	enum rwsem_waiter_type type;
+#ifdef CONFIG_RWSEM_SCHED_BOOST
+	/* Fits in the 4-byte padding hole after @type on 64-bit. */
+	u8 boost_prio;
+#endif
 	unsigned long timeout;
 	bool handoff_set;
 };
@@ -348,6 +603,176 @@ enum rwsem_wake_type {
 	RWSEM_WAKE_READERS,	/* Wake readers only */
 	RWSEM_WAKE_READ_OWNED	/* Waker thread holds the read lock */
 };
+
+static inline
+struct rwsem_waiter *next_waiter(const struct rw_semaphore *sem,
+				 const struct rwsem_waiter *waiter)
+	__must_hold(&sem->wait_lock)
+{
+	struct rwsem_waiter *next = list_first_entry(&waiter->list,
+						     struct rwsem_waiter, list);
+	if (next == sem->first_waiter)
+		return NULL;
+	return next;
+}
+
+#ifdef CONFIG_RWSEM_SCHED_BOOST
+/*
+ * Sample current's priority for boost decisions before taking
+ * wait_lock, so recalc never chases w->task.  SCHED_IDLE ranks below
+ * nice 19 unless PI-boosted into RT, a transitive rwsem boost counts
+ * without changing current->prio, and nice -20 caps it to protect
+ * RT/DL.
+ */
+static inline void rwsem_waiter_init_prio(struct rwsem_waiter *waiter)
+{
+	int prio;
+
+	waiter->boost_prio = MAX_PRIO;
+	if (!static_branch_likely(&rwsem_boost_key))
+		return;
+
+	prio = READ_ONCE(current->prio);
+	if (READ_ONCE(current->policy) == SCHED_IDLE && prio >= MAX_RT_PRIO)
+		prio = MAX_PRIO;
+	prio = min_t(int, prio, READ_ONCE(current->rwsem_boost.prio));
+	waiter->boost_prio = max_t(int, prio, MAX_RT_PRIO);
+}
+
+static inline unsigned long
+rwsem_waiter_prio_bits(const struct rwsem_waiter *waiter)
+{
+	return (unsigned long)(MAX_PRIO - waiter->boost_prio) <<
+	       RWSEM_BOOST_PRIO_SHIFT;
+}
+
+/*
+ * Return the sem->count delta that publishes @waiter's priority, or 0
+ * if it does not outrank the queued waiters.  The published value is
+ * the maximum over the queue; wait_lock serializes all its updates.
+ */
+static inline long
+rwsem_waiter_prio_add_delta(struct rw_semaphore *sem,
+			    const struct rwsem_waiter *waiter)
+	__must_hold(&sem->wait_lock)
+{
+	unsigned long cur_bits, new_bits;
+
+	cur_bits = atomic_long_read(&sem->count) & RWSEM_BOOST_PRIO_MASK;
+	new_bits = rwsem_waiter_prio_bits(waiter);
+	if (new_bits <= cur_bits)
+		return 0;
+	return (long)(new_bits - cur_bits);
+}
+
+#define RWSEM_PRIO_RECALC_LIMIT	64
+
+/*
+ * Waiters whose best encoded priority is @gone_bits left while others
+ * remain.  Only losing a top waiter can lower the published maximum,
+ * so stop at the first remaining waiter that still matches (or beats)
+ * @top_bits.  Scan from @start with @bits already accumulated from
+ * earlier remaining waiters, capping at RWSEM_PRIO_RECALC_LIMIT nodes
+ * under wait_lock: if capped, publish the max of the scanned prefix so
+ * @top_bits never stays pinned stale, and allow later rescans to raise
+ * it back if a higher-priority waiter enters the prefix.
+ * Return the sem->count delta relative to @cur_count.
+ */
+static long rwsem_waiter_prio_recalc_delta(struct rw_semaphore *sem,
+					   long cur_count,
+					   unsigned long gone_bits,
+					   struct rwsem_waiter *start,
+					   unsigned long bits)
+	__must_hold(&sem->wait_lock)
+{
+	unsigned long top_bits = cur_count & RWSEM_BOOST_PRIO_MASK;
+	struct rwsem_waiter *w;
+	int scanned = 0;
+
+	if (top_bits == 0 || gone_bits < top_bits) {
+		/*
+		 * O(1) check of the new head waiter heals @top_bits if a
+		 * prior capped scan dropped it below a waiter that now
+		 * reached the front (including after 64 SCHED_IDLE waiters).
+		 */
+		unsigned long first_bits =
+			rwsem_waiter_prio_bits(sem->first_waiter);
+
+		if (first_bits > top_bits)
+			return (long)first_bits - (long)top_bits;
+		return 0;
+	}
+
+	for (w = start; w && bits < top_bits; w = next_waiter(sem, w)) {
+		if (++scanned > RWSEM_PRIO_RECALC_LIMIT)
+			break;
+		bits = max(bits, rwsem_waiter_prio_bits(w));
+	}
+	return (long)bits - (long)top_bits;
+}
+
+/* Publish @waiter's priority if it outranks the queued waiters. */
+static inline void rwsem_waiter_prio_add(struct rw_semaphore *sem,
+					 const struct rwsem_waiter *waiter)
+	__must_hold(&sem->wait_lock)
+{
+	long delta = rwsem_waiter_prio_add_delta(sem, waiter);
+
+	if (delta != 0)
+		atomic_long_add(delta, &sem->count);
+}
+
+/* Republish the top priority after @waiter left; others remain. */
+static inline void rwsem_waiter_prio_del(struct rw_semaphore *sem,
+					 const struct rwsem_waiter *waiter)
+	__must_hold(&sem->wait_lock)
+{
+	long delta;
+
+	delta = rwsem_waiter_prio_recalc_delta(sem,
+					       atomic_long_read(&sem->count),
+					       rwsem_waiter_prio_bits(waiter),
+					       sem->first_waiter, 0);
+	if (delta != 0)
+		atomic_long_add(delta, &sem->count);
+}
+#else
+static inline void rwsem_waiter_init_prio(struct rwsem_waiter *waiter)
+{
+}
+
+static inline unsigned long
+rwsem_waiter_prio_bits(const struct rwsem_waiter *waiter)
+{
+	return 0;
+}
+
+static inline long
+rwsem_waiter_prio_add_delta(struct rw_semaphore *sem,
+			    const struct rwsem_waiter *waiter)
+{
+	return 0;
+}
+
+static inline long rwsem_waiter_prio_recalc_delta(struct rw_semaphore *sem,
+						  long cur_count,
+						  unsigned long gone_bits,
+						  struct rwsem_waiter *start,
+						  unsigned long bits)
+{
+	return 0;
+}
+
+static inline void rwsem_waiter_prio_add(struct rw_semaphore *sem,
+					 const struct rwsem_waiter *waiter)
+{
+}
+
+static inline void rwsem_waiter_prio_del(struct rw_semaphore *sem,
+					 const struct rwsem_waiter *waiter)
+{
+}
+#endif
 
 /*
  * The typical HZ value is either 250 or 1000. So set the minimum waiting
@@ -378,6 +803,7 @@ bool __rwsem_del_waiter(struct rw_semaphore *sem, struct rwsem_waiter *waiter)
 						     struct rwsem_waiter, list);
 	}
 	list_del(&waiter->list);
+	rwsem_waiter_prio_del(sem, waiter);
 
 	return true;
 }
@@ -396,20 +822,9 @@ rwsem_del_waiter(struct rw_semaphore *sem, struct rwsem_waiter *waiter)
 	lockdep_assert_held(&sem->wait_lock);
 	if (__rwsem_del_waiter(sem, waiter))
 		return true;
-	atomic_long_andnot(RWSEM_FLAG_HANDOFF | RWSEM_FLAG_WAITERS, &sem->count);
+	atomic_long_andnot(RWSEM_FLAG_HANDOFF | RWSEM_FLAG_WAITERS |
+			   RWSEM_BOOST_PRIO_MASK, &sem->count);
 	return false;
-}
-
-static inline
-struct rwsem_waiter *next_waiter(const struct rw_semaphore *sem,
-				 const struct rwsem_waiter *waiter)
-	__must_hold(&sem->wait_lock)
-{
-	struct rwsem_waiter *next = list_first_entry(&waiter->list,
-						     struct rwsem_waiter, list);
-	if (next == sem->first_waiter)
-		return NULL;
-	return next;
 }
 
 /*
@@ -432,6 +847,7 @@ static void rwsem_mark_wake(struct rw_semaphore *sem,
 {
 	struct rwsem_waiter *waiter, *next;
 	long oldcount, woken = 0, adjustment = 0;
+	unsigned long woken_bits = 0, rem_bits = 0;
 	struct list_head wlist;
 
 	lockdep_assert_held(&sem->wait_lock);
@@ -527,10 +943,13 @@ static void rwsem_mark_wake(struct rw_semaphore *sem,
 	INIT_LIST_HEAD(&wlist);
 	do {
 		next = next_waiter(sem, waiter);
-		if (waiter->type == RWSEM_WAITING_FOR_WRITE)
+		if (waiter->type == RWSEM_WAITING_FOR_WRITE) {
+			rem_bits = max(rem_bits, rwsem_waiter_prio_bits(waiter));
 			continue;
+		}
 
 		woken++;
+		woken_bits = max(woken_bits, rwsem_waiter_prio_bits(waiter));
 		list_move_tail(&waiter->list, &wlist);
 		if (sem->first_waiter == waiter)
 			sem->first_waiter = next;
@@ -554,13 +973,27 @@ static void rwsem_mark_wake(struct rw_semaphore *sem,
 		adjustment -= RWSEM_FLAG_WAITERS;
 		if (oldcount & RWSEM_FLAG_HANDOFF)
 			adjustment -= RWSEM_FLAG_HANDOFF;
+		adjustment -= oldcount & RWSEM_BOOST_PRIO_MASK;
 	} else if (woken) {
+		unsigned long top_bits = oldcount & RWSEM_BOOST_PRIO_MASK;
+
 		/*
 		 * When we've woken a reader, we no longer need to force
 		 * writers to give up the lock and we can clear HANDOFF.
 		 */
 		if (oldcount & RWSEM_FLAG_HANDOFF)
 			adjustment -= RWSEM_FLAG_HANDOFF;
+		if (next)
+			rem_bits = max(rem_bits,
+				       rwsem_waiter_prio_bits(sem->first_waiter));
+		if (!next || rem_bits > top_bits)
+			adjustment += (long)rem_bits - (long)top_bits;
+		else if (rem_bits < top_bits)
+			adjustment += rwsem_waiter_prio_recalc_delta(sem,
+								     oldcount,
+								     woken_bits,
+								     next,
+								     rem_bits);
 	}
 
 	if (adjustment)
@@ -663,7 +1096,8 @@ static inline bool rwsem_try_write_lock(struct rw_semaphore *sem,
 			new &= ~RWSEM_FLAG_HANDOFF;
 
 			if (list_empty(&first->list))
-				new &= ~RWSEM_FLAG_WAITERS;
+				new &= ~(RWSEM_FLAG_WAITERS |
+					 RWSEM_BOOST_PRIO_MASK);
 		}
 	} while (!atomic_long_try_cmpxchg_acquire(&sem->count, &count, new));
 
@@ -679,12 +1113,18 @@ static inline bool rwsem_try_write_lock(struct rw_semaphore *sem,
 	}
 
 	/*
+	 * Publish ownership before __rwsem_del_waiter() so optimistic
+	 * spinners do not observe OWNER_NULL while wait-list priority
+	 * recalculation runs.
+	 */
+	rwsem_set_owner(sem);
+
+	/*
 	 * Have rwsem_try_write_lock() fully imply rwsem_del_waiter() on
 	 * success.
 	 */
 	__rwsem_del_waiter(sem, waiter);
 
-	rwsem_set_owner(sem);
 	return true;
 }
 
@@ -1019,7 +1459,17 @@ rwsem_down_read_slowpath(struct rw_semaphore *sem, long count, unsigned int stat
 	long adjustment = -RWSEM_READER_BIAS;
 	long rcnt = (count >> RWSEM_READER_SHIFT);
 	struct rwsem_waiter waiter, *first;
+	int slot;
 	DEFINE_WAKE_Q(wake_q);
+
+	/*
+	 * Sample waiter priority before tracking @sem, so a tick cannot
+	 * boost current from @sem's own wait queue and poison it.
+	 * Track @sem before queueing, as rwsem_mark_wake() grants the
+	 * lock to queued readers before they run; out_nolock untracks.
+	 */
+	rwsem_waiter_init_prio(&waiter);
+	rwsem_boost_track(sem);
 
 	/*
 	 * To prevent a constant stream of readers from starving a sleeping
@@ -1081,6 +1531,7 @@ queue:
 	} else {
 		list_add_tail(&waiter.list, &first->list);
 	}
+	adjustment += rwsem_waiter_prio_add_delta(sem, &waiter);
 
 	/* we're now waiting on the lock, but no longer actively locking */
 	count = atomic_long_add_return(adjustment, &sem->count);
@@ -1125,8 +1576,12 @@ queue:
 	return sem;
 
 out_nolock:
+	/* Under wait_lock: drop the slot before @sem may be freed. */
+	slot = __rwsem_boost_untrack(sem);
 	rwsem_del_wake_waiter(sem, &waiter, &wake_q);
 	__set_current_state(TASK_RUNNING);
+	/* Undo any boost that the signal wakeup took from the slot. */
+	rwsem_boost_maybe_drop_slot(slot);
 	lockevent_inc(rwsem_rlock_fail);
 	trace_contention_end(sem, -EINTR);
 	return ERR_PTR(-EINTR);
@@ -1155,6 +1610,7 @@ rwsem_down_write_slowpath(struct rw_semaphore *sem, int state)
 	waiter.type = RWSEM_WAITING_FOR_WRITE;
 	waiter.timeout = jiffies + RWSEM_WAIT_TIMEOUT;
 	waiter.handoff_set = false;
+	rwsem_waiter_init_prio(&waiter);
 
 	raw_spin_lock_irq(&sem->wait_lock);
 
@@ -1163,6 +1619,7 @@ rwsem_down_write_slowpath(struct rw_semaphore *sem, int state)
 		list_add_tail(&waiter.list, &first->list);
 		rwsem_cond_wake_waiter(sem, atomic_long_read(&sem->count),
 				       &wake_q);
+		rwsem_waiter_prio_add(sem, &waiter);
 		if (!wake_q_empty(&wake_q)) {
 			/*
 			 * We want to minimize wait_lock hold time especially
@@ -1175,7 +1632,8 @@ rwsem_down_write_slowpath(struct rw_semaphore *sem, int state)
 	} else {
 		INIT_LIST_HEAD(&waiter.list);
 		sem->first_waiter = &waiter;
-		atomic_long_or(RWSEM_FLAG_WAITERS, &sem->count);
+		atomic_long_or(RWSEM_FLAG_WAITERS |
+			       rwsem_waiter_prio_bits(&waiter), &sem->count);
 	}
 
 	/* wait until we successfully acquire the lock */
@@ -1327,6 +1785,7 @@ static inline int __down_read_trylock(struct rw_semaphore *sem)
 		if (atomic_long_try_cmpxchg_acquire(&sem->count, &tmp,
 						    tmp + RWSEM_READER_BIAS)) {
 			rwsem_set_reader_owned(sem);
+			rwsem_boost_track_trylock(sem);
 			ret = 1;
 			break;
 		}
@@ -1344,9 +1803,14 @@ static __always_inline int __down_write_common(struct rw_semaphore *sem, int sta
 
 	preempt_disable();
 	if (unlikely(!rwsem_write_trylock(sem))) {
-		if (IS_ERR(rwsem_down_write_slowpath(sem, state)))
+		sem = rwsem_down_write_slowpath(sem, state);
+		if (IS_ERR(sem)) {
 			ret = -EINTR;
+			goto out;
+		}
 	}
+	rwsem_boost_track(sem);
+out:
 	preempt_enable();
 	return ret;
 }
@@ -1368,6 +1832,8 @@ static inline int __down_write_trylock(struct rw_semaphore *sem)
 	preempt_disable();
 	DEBUG_RWSEMS_WARN_ON(sem->magic != sem, sem);
 	ret = rwsem_write_trylock(sem);
+	if (ret == 1)
+		rwsem_boost_track_trylock(sem);
 	preempt_enable();
 
 	return ret;
@@ -1378,12 +1844,14 @@ static inline int __down_write_trylock(struct rw_semaphore *sem)
  */
 static inline void __up_read(struct rw_semaphore *sem)
 {
+	int slot;
 	long tmp;
 
 	DEBUG_RWSEMS_WARN_ON(sem->magic != sem, sem);
 	DEBUG_RWSEMS_WARN_ON(!is_rwsem_reader_owned(sem), sem);
 
 	preempt_disable();
+	slot = __rwsem_boost_untrack(sem);
 	rwsem_clear_reader_owned(sem);
 	tmp = atomic_long_add_return_release(-RWSEM_READER_BIAS, &sem->count);
 	DEBUG_RWSEMS_WARN_ON(tmp < 0, sem);
@@ -1395,6 +1863,9 @@ static inline void __up_read(struct rw_semaphore *sem)
 		rwsem_wake(sem);
 	}
 	preempt_enable();
+
+	/* Drop any boost after the wakeup, with preemption enabled. */
+	rwsem_boost_maybe_drop_slot(slot);
 }
 
 /*
@@ -1402,6 +1873,7 @@ static inline void __up_read(struct rw_semaphore *sem)
  */
 static inline void __up_write(struct rw_semaphore *sem)
 {
+	int slot;
 	long tmp;
 
 	DEBUG_RWSEMS_WARN_ON(sem->magic != sem, sem);
@@ -1413,6 +1885,7 @@ static inline void __up_write(struct rw_semaphore *sem)
 			    !rwsem_test_oflags(sem, RWSEM_NONSPINNABLE), sem);
 
 	preempt_disable();
+	slot = __rwsem_boost_untrack(sem);
 	rwsem_clear_owner(sem);
 	tmp = atomic_long_fetch_add_release(-RWSEM_WRITER_LOCKED, &sem->count);
 	if (unlikely(tmp & RWSEM_FLAG_WAITERS)) {
@@ -1420,6 +1893,7 @@ static inline void __up_write(struct rw_semaphore *sem)
 		rwsem_wake(sem);
 	}
 	preempt_enable();
+	rwsem_boost_maybe_drop_slot(slot);
 }
 
 /*
@@ -1446,6 +1920,7 @@ static inline void __downgrade_write(struct rw_semaphore *sem)
 		rwsem_downgrade_wake(sem);
 	}
 	preempt_enable();
+	rwsem_boost_maybe_drop_sem(sem);
 }
 
 #else /* !CONFIG_PREEMPT_RT */
@@ -1735,21 +2210,6 @@ void _down_write_nest_lock(struct rw_semaphore *sem, struct lockdep_map *nest)
 }
 EXPORT_SYMBOL(_down_write_nest_lock);
 
-void down_read_non_owner(struct rw_semaphore *sem)
-	__no_context_analysis
-{
-	might_sleep();
-	__down_read(sem);
-	/*
-	 * The owner value for a reader-owned lock is mostly for debugging
-	 * purpose only and is not critical to the correct functioning of
-	 * rwsem. So it is perfectly fine to set it in a preempt-enabled
-	 * context here.
-	 */
-	__rwsem_set_reader_owned(sem, NULL);
-}
-EXPORT_SYMBOL(down_read_non_owner);
-
 void down_write_nested(struct rw_semaphore *sem, int subclass)
 	__no_context_analysis
 {
@@ -1774,6 +2234,26 @@ int __sched down_write_killable_nested(struct rw_semaphore *sem, int subclass)
 	return 0;
 }
 EXPORT_SYMBOL(down_write_killable_nested);
+
+#endif
+
+#if defined(CONFIG_DEBUG_LOCK_ALLOC) || defined(CONFIG_RWSEM_SCHED_BOOST)
+void down_read_non_owner(struct rw_semaphore *sem)
+	__no_context_analysis
+{
+	might_sleep();
+	__down_read(sem);
+	/* Another context releases it: leave no slot behind. */
+	rwsem_boost_untrack(sem);
+	/*
+	 * The owner value for a reader-owned lock is mostly for debugging
+	 * purpose only and is not critical to the correct functioning of
+	 * rwsem. So it is perfectly fine to set it in a preempt-enabled
+	 * context here.
+	 */
+	__rwsem_set_reader_owned(sem, NULL);
+}
+EXPORT_SYMBOL(down_read_non_owner);
 
 void up_read_non_owner(struct rw_semaphore *sem)
 	__no_context_analysis
