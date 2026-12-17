@@ -15,6 +15,12 @@ struct nouveau_svmm {
 	} unmanaged;
 
 	struct mutex mutex;
+	/*
+	 * Task running a migration for this svmm, see invalidate_range_start.
+	 * Cleared with cmpxchg(): only by the task that set it. Overwritten
+	 * by a concurrent migration, it only costs extra invalidations.
+	 */
+	struct task_struct *migrating;
 };
 
 #if IS_ENABLED(CONFIG_DRM_NOUVEAU_SVM)
@@ -29,7 +35,6 @@ int nouveau_svmm_join(struct nouveau_svmm *, u64 inst);
 void nouveau_svmm_part(struct nouveau_svmm *, u64 inst);
 int nouveau_svmm_bind(struct drm_device *, void *, struct drm_file *);
 
-void nouveau_svmm_invalidate(struct nouveau_svmm *svmm, u64 start, u64 limit);
 u64 *nouveau_pfns_alloc(unsigned long npages);
 void nouveau_pfns_free(u64 *pfns);
 void nouveau_pfns_map(struct nouveau_svmm *svmm, struct mm_struct *mm,
