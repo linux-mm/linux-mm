@@ -315,7 +315,7 @@ static void dmirror_do_update(struct dmirror *dmirror, unsigned long start,
 	 * Therefore, it is OK to just clear the entry.
 	 */
 	xa_for_each_range(&dmirror->pt, pfn, entry, start >> PAGE_SHIFT,
-			  end >> PAGE_SHIFT)
+			  (end >> PAGE_SHIFT) - 1)
 		xa_erase(&dmirror->pt, pfn);
 }
 
