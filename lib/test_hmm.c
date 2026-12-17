@@ -93,6 +93,10 @@ struct dmirror {
 	struct mmu_interval_notifier	notifier;
 	struct mutex			mutex;
 	__u64			flags;
+	/* Task running a migration for this dmirror, see invalidate */
+	struct task_struct		*migrating;
+	/* One ioctl at a time: none runs during a migration of this dmirror */
+	struct mutex			ioctl_mutex;
 };
 
 /*
@@ -172,6 +176,7 @@ static int dmirror_fops_open(struct inode *inode, struct file *filp)
 
 	dmirror->mdevice = container_of(cdev, struct dmirror_device, cdevice);
 	mutex_init(&dmirror->mutex);
+	mutex_init(&dmirror->ioctl_mutex);
 	xa_init(&dmirror->pt);
 
 	ret = mmu_interval_notifier_insert(&dmirror->notifier, current->mm,
@@ -290,6 +295,20 @@ static int dmirror_do_fault(struct dmirror *dmirror, struct hmm_range *range)
 		page = hmm_pfn_to_page(*pfns);
 		WARN_ON(!page);
 
+		/*
+		 * Device private pages are backed by system pages: map those.
+		 * The entry holds no reference: when the page migrates away,
+		 * every dmirror but the one running the migration invalidates
+		 * it, and that one updates its page table itself.
+		 */
+		if (is_device_private_page(page)) {
+			struct folio *folio = page_folio(page);
+			struct page *rpage = BACKING_PAGE(folio_page(folio, 0));
+
+			page = folio_page(page_folio(rpage),
+					  folio_page_idx(folio, page));
+		}
+
 		entry = page;
 		if (*pfns & HMM_PFN_WRITE)
 			entry = xa_tag_pointer(entry, DPT_XA_TAG_WRITE);
@@ -326,11 +345,15 @@ static bool dmirror_interval_invalidate(struct mmu_interval_notifier *mni,
 	struct dmirror *dmirror = container_of(mni, struct dmirror, notifier);
 
 	/*
-	 * Ignore invalidation callbacks for device private pages since
-	 * the invalidation is handled as part of the migration process.
+	 * Ignore the invalidation of a migration this dmirror is running
+	 * itself: its page table is updated as part of that migration. Every
+	 * other dmirror of the device, and every migration this dmirror isn't
+	 * running (another dmirror's, a CPU fault back), still invalidates,
+	 * so no dmirror keeps a page that is migrated away and freed.
 	 */
 	if (range->event == MMU_NOTIFY_MIGRATE &&
-	    range->owner == dmirror->mdevice)
+	    range->owner == dmirror->mdevice &&
+	    READ_ONCE(dmirror->migrating) == current)
 		return true;
 
 	if (mmu_notifier_range_blockable(range))
@@ -1194,7 +1217,6 @@ static vm_fault_t dmirror_devmem_fault_alloc_and_copy(struct migrate_vma *args,
 
 			src_page = pfn_to_page(page_to_pfn(spage) + i);
 
-			xa_erase(&dmirror->pt, addr >> PAGE_SHIFT);
 			addr += PAGE_SIZE;
 			copy_highpage(dst_page, src_page);
 		}
@@ -1320,6 +1342,7 @@ static int dmirror_migrate_to_device(struct dmirror *dmirror,
 
 	ret = 0;
 	mmap_read_lock(mm);
+	WRITE_ONCE(dmirror->migrating, current);
 	for (addr = start; addr < end; addr = next) {
 		vma = vma_lookup(mm, addr);
 		if (!vma || !(vma->vm_flags & VM_READ)) {
@@ -1348,6 +1371,7 @@ static int dmirror_migrate_to_device(struct dmirror *dmirror,
 		dmirror_migrate_finalize_and_map(&args, dmirror);
 		migrate_vma_finalize(&args);
 	}
+	WRITE_ONCE(dmirror->migrating, NULL);
 	mmap_read_unlock(mm);
 	mmput(mm);
 
@@ -1371,6 +1395,7 @@ static int dmirror_migrate_to_device(struct dmirror *dmirror,
 	goto free_mem;
 
 out:
+	WRITE_ONCE(dmirror->migrating, NULL);
 	mmap_read_unlock(mm);
 	mmput(mm);
 free_mem:
@@ -1634,6 +1659,7 @@ static long dmirror_fops_unlocked_ioctl(struct file *filp,
 	cmd.cpages = 0;
 	cmd.faults = 0;
 
+	mutex_lock(&dmirror->ioctl_mutex);
 	switch (command) {
 	case HMM_DMIRROR_READ:
 		ret = dmirror_read(dmirror, &cmd);
@@ -1676,8 +1702,9 @@ static long dmirror_fops_unlocked_ioctl(struct file *filp,
 		ret = dmirror_read_unlocked(dmirror, &cmd, 0);
 		break;
 	default:
-		return -EINVAL;
+		ret = -EINVAL;
 	}
+	mutex_unlock(&dmirror->ioctl_mutex);
 	if (ret)
 		return ret;
 
@@ -1820,9 +1847,9 @@ static vm_fault_t dmirror_devmem_fault(struct vm_fault *vmf)
 	}
 	migrate_vma_pages(&args);
 	/*
-	 * No device finalize step is needed since
-	 * dmirror_devmem_fault_alloc_and_copy() will have already
-	 * invalidated the device page table.
+	 * No device finalize step is needed: the MMU_NOTIFY_MIGRATE
+	 * invalidation of migrate_vma_setup() already cleared the range from
+	 * the page table of every dmirror.
 	 */
 	migrate_vma_finalize(&args);
 err:
