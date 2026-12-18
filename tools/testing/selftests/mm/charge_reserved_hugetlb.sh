@@ -11,8 +11,8 @@ if [[ $(id -u) -ne 0 ]]; then
   exit $ksft_skip
 fi
 
-if ! command -v killall >/dev/null 2>&1; then
-  echo "killall not available. Skipping..."
+if ! command -v pidof >/dev/null 2>&1; then
+  echo "pidof not available. Skipping..."
   exit $ksft_skip
 fi
 
@@ -284,10 +284,11 @@ function write_hugetlbfs_and_get_usage() {
 function cleanup_hugetlb_memory() {
   set +e
   local cgroup
-  if [[ "$(pgrep -f write_to_hugetlbfs)" != "" ]]; then
+  local pids=$(pidof write_to_hugetlbfs)
+  if [[ "$pids" != "" ]]; then
     echo killing write_to_hugetlbfs
-    killall -2 write_to_hugetlbfs
-    while pgrep -f write_to_hugetlbfs > /dev/null; do
+    kill -2 $pids
+    while kill -0 $pids 2> /dev/null; do
       sleep 0.1
     done
     for cgroup in "$@"; do
