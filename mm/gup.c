@@ -1759,8 +1759,9 @@ static __always_inline long __get_user_pages_locked(struct mm_struct *mm,
 	 * lock must be released when this returns.
 	 */
 	if (!*locked) {
-		if (mmap_read_lock_killable(mm))
-			return -EAGAIN;
+		ret = mmap_read_lock_killable(mm);
+		if (ret)
+			return ret;
 		must_unlock = true;
 		*locked = 1;
 	}
@@ -2093,8 +2094,9 @@ static long __get_user_pages_locked(struct mm_struct *mm, unsigned long start,
 	 * lock must be released when this returns.
 	 */
 	if (!*locked) {
-		if (mmap_read_lock_killable(mm))
-			return -EAGAIN;
+		ret = mmap_read_lock_killable(mm);
+		if (ret)
+			return ret;
 		must_unlock = true;
 		*locked = 1;
 	}
