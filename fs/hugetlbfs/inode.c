@@ -475,6 +475,12 @@ hugetlb_vmdelete_list(struct address_space *mapping, pgoff_t start,
 {
 	struct vm_area_struct *vma;
 
+	lockdep_assert_held_write(&mapping->invalidate_lock);
+
+	i_mmap_lock_write(mapping);
+	if (!mapping_mapped(mapping))
+		goto unlock;
+
 	/*
 	 * end == 0 indicates that the entire range after start should be
 	 * unmapped.  Note, end is exclusive, whereas the interval tree takes
@@ -482,10 +488,17 @@ hugetlb_vmdelete_list(struct address_space *mapping, pgoff_t start,
 	 */
 	mapping_rmap_tree_foreach(vma, mapping, start,
 				  end ? end - 1 : ULONG_MAX) {
+		const bool need_vma_lock = __vma_shareable_lock(vma);
 		unsigned long v_start;
 		unsigned long v_end;
 
-		if (!hugetlb_vma_trylock_write(vma))
+		/*
+		 * We only need additional VMA locking here for PMD table
+		 * sharing, which synchronizes on the shareable lock. Other VMAs
+		 * never share PMD tables, so we can unmap them without it: the
+		 * invalidate lock keeps out faults in private mappings.
+		 */
+		if (need_vma_lock && !hugetlb_vma_trylock_write(vma))
 			continue;
 
 		v_start = vma_offset_start(vma, start);
@@ -493,13 +506,11 @@ hugetlb_vmdelete_list(struct address_space *mapping, pgoff_t start,
 
 		unmap_hugepage_range(vma, v_start, v_end, NULL, zap_flags);
 
-		/*
-		 * Note that vma lock only exists for shared/non-private
-		 * vmas.  Therefore, lock is not held when calling
-		 * unmap_hugepage_range for private vmas.
-		 */
-		hugetlb_vma_unlock_write(vma);
+		if (need_vma_lock)
+			hugetlb_vma_unlock_write(vma);
 	}
+unlock:
+	i_mmap_unlock_write(mapping);
 }
 
 /*
@@ -629,12 +640,8 @@ static void hugetlb_vmtruncate(struct inode *inode, loff_t offset)
 	 * truncated range. Existing folios and reservations are cleaned up
 	 * below.
 	 */
+	hugetlb_vmdelete_list(mapping, pgoff, 0, ZAP_FLAG_DROP_MARKER);
 	filemap_invalidate_unlock(mapping);
-
-	i_mmap_lock_write(mapping);
-	if (mapping_mapped(mapping))
-		hugetlb_vmdelete_list(mapping, pgoff, 0, ZAP_FLAG_DROP_MARKER);
-	i_mmap_unlock_write(mapping);
 	remove_inode_hugepages(inode, offset, LLONG_MAX);
 }
 
@@ -695,12 +702,10 @@ static long hugetlbfs_punch_hole(struct inode *inode, loff_t offset, loff_t len)
 
 	/* Unmap users of full pages in the hole. */
 	if (hole_end > hole_start) {
-		i_mmap_lock_write(mapping);
-		if (mapping_mapped(mapping))
-			hugetlb_vmdelete_list(mapping,
-					      hole_start >> PAGE_SHIFT,
-					      hole_end >> PAGE_SHIFT, 0);
-		i_mmap_unlock_write(mapping);
+		filemap_invalidate_lock(mapping);
+		hugetlb_vmdelete_list(mapping, hole_start >> PAGE_SHIFT,
+				      hole_end >> PAGE_SHIFT, 0);
+		filemap_invalidate_unlock(mapping);
 	}
 
 	/* If range extends beyond last full page, zero partial page. */
