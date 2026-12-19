@@ -220,6 +220,12 @@ static int pagemap_range(struct dev_pagemap *pgmap, struct mhp_params *params,
 
 		error = arch_add_memory(nid, range->start, range_len(range),
 					params);
+		if (error) {
+			kasan_remove_zero_shadow(__va(range->start),
+						 range_len(range));
+			mem_hotplug_done();
+			goto err_kasan;
+		}
 	}
 
 	if (!error) {
@@ -233,7 +239,7 @@ static int pagemap_range(struct dev_pagemap *pgmap, struct mhp_params *params,
 
 	mem_hotplug_done();
 	if (error)
-		goto err_add_memory;
+		goto err_kasan;
 
 	/*
 	 * Initialization of the pages has been deferred until now in order
@@ -247,9 +253,6 @@ static int pagemap_range(struct dev_pagemap *pgmap, struct mhp_params *params,
 		percpu_ref_get_many(&pgmap->ref, pfn_len(pgmap, range_id));
 	return 0;
 
-err_add_memory:
-	if (!is_private)
-		kasan_remove_zero_shadow(__va(range->start), range_len(range));
 err_kasan:
 	pfnmap_untrack(PHYS_PFN(range->start), range_len(range));
 err_pfn_remap:
@@ -491,6 +494,9 @@ void free_zone_device_folio(struct folio *folio)
 	}
 }
 
+#define ZONE_DEVICE_FLAGS_CLEAR_AT_INIT \
+	(PAGE_FLAGS_CHECK_AT_PREP & ~BIT(PG_reserved))
+
 void zone_device_page_init(struct page *page, struct dev_pagemap *pgmap,
 			   unsigned int order)
 {
@@ -503,12 +509,12 @@ void zone_device_page_init(struct page *page, struct dev_pagemap *pgmap,
 		struct folio *new_folio = (struct folio *)new_page;
 
 		/*
-		 * new_page could have been part of previous higher order folio
-		 * which encodes the order, in page + 1, in the flags bits. We
-		 * blindly clear bits which could have set my order field here,
-		 * including page head.
+		 * free_zone_device_folio() leaves most flags of the last use
+		 * set, so clear what the page allocator clears. new_page could
+		 * also have been part of previous higher order folio which
+		 * encodes the order, in page + 1, in the flags bits.
 		 */
-		new_page->flags.f &= ~0xffUL;	/* Clear possible order, page head */
+		new_page->flags.f &= ~ZONE_DEVICE_FLAGS_CLEAR_AT_INIT;
 
 #ifdef NR_PAGES_IN_LARGE_FOLIO
 		/*

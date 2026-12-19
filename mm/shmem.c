@@ -864,6 +864,7 @@ static void shmem_unused_huge_del(struct inode *inode)
 struct shmem_unused_huge_scan {
 	struct list_head list;
 	struct shrink_control *sc;
+	gfp_t gfp;
 };
 
 static enum lru_status shmem_unused_huge_isolate(struct list_head *item,
@@ -885,11 +886,11 @@ static enum lru_status shmem_unused_huge_isolate(struct list_head *item,
 		return LRU_SKIP;
 
 	/*
-	 * Do not grab temporary inode references if eviction is disallowed, as
-	 * we might later put the last remaining one and deadlock (e.g.,
-	 * swapoff).
+	 * Do not grab temporary inode references if we might not be able to
+	 * put the last remaining one: without __GFP_FS, or if eviction is
+	 * disallowed (e.g., swapoff).
 	 */
-	if (atomic_read(&info->stop_eviction)) {
+	if (!(scan->gfp & __GFP_FS) || atomic_read(&info->stop_eviction)) {
 		spin_unlock(&info->lock);
 		return LRU_SKIP;
 	}
@@ -991,7 +992,7 @@ static void shmem_unused_huge_requeue(struct inode *inode, struct folio *folio)
 }
 
 static unsigned long shmem_unused_huge_shrink(struct shmem_sb_info *sbinfo,
-		struct shrink_control *sc, unsigned long nr_to_free)
+		struct shrink_control *sc, unsigned long nr_to_free, gfp_t gfp)
 {
 	struct shmem_unused_huge_scan scan;
 	struct inode *inode;
@@ -1002,6 +1003,7 @@ static unsigned long shmem_unused_huge_shrink(struct shmem_sb_info *sbinfo,
 
 	INIT_LIST_HEAD(&scan.list);
 	scan.sc = sc;
+	scan.gfp = current_gfp_context(gfp);
 	if (sc)
 		list_lru_shrink_walk(&sbinfo->shrinklist, sc,
 				     shmem_unused_huge_isolate, &scan);
@@ -1088,7 +1090,7 @@ static long shmem_unused_huge_scan(struct super_block *sb,
 	if (!list_lru_shrink_count(&sbinfo->shrinklist, sc))
 		return SHRINK_STOP;
 
-	return shmem_unused_huge_shrink(sbinfo, sc, 0);
+	return shmem_unused_huge_shrink(sbinfo, sc, 0, sc->gfp_mask);
 }
 
 static long shmem_unused_huge_count(struct super_block *sb,
@@ -1112,7 +1114,7 @@ static void shmem_unused_huge_del(struct inode *inode)
 }
 
 static unsigned long shmem_unused_huge_shrink(struct shmem_sb_info *sbinfo,
-		struct shrink_control *sc, unsigned long nr_to_free)
+		struct shrink_control *sc, unsigned long nr_to_free, gfp_t gfp)
 {
 	return 0;
 }
@@ -2334,7 +2336,7 @@ allocated:
 		 * Try to reclaim some space by splitting a few
 		 * large folios beyond i_size on the filesystem.
 		 */
-		shmem_unused_huge_shrink(sbinfo, NULL, pages);
+		shmem_unused_huge_shrink(sbinfo, NULL, pages, gfp);
 		/*
 		 * And do a shmem_recalc_inode() to account for freed pages:
 		 * except our folio is there in cache, so not quite balanced.
@@ -3726,6 +3728,18 @@ shmem_write_end(const struct kiocb *iocb, struct address_space *mapping,
 	return copied;
 }
 
+static loff_t shmem_reread_isize(struct inode *inode, struct folio *folio,
+		loff_t isize)
+{
+	if (folio)
+		return i_size_read(inode);
+	/*
+	 * Without a folio, a write might have filled the hole and grown the
+	 * file since the lookup: don't return zeros beyond the old i_size.
+	 */
+	return min(isize, i_size_read(inode));
+}
+
 static ssize_t shmem_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
 	struct file *file = iocb->ki_filp;
@@ -3773,7 +3787,7 @@ static ssize_t shmem_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 		 * We must evaluate after, since reads (unlike writes)
 		 * are called without i_rwsem protection against truncate
 		 */
-		i_size = i_size_read(inode);
+		i_size = shmem_reread_isize(inode, folio, i_size);
 		if (unlikely(iocb->ki_pos >= i_size)) {
 			if (folio)
 				folio_put(folio);
@@ -3929,7 +3943,8 @@ static ssize_t shmem_file_splice_read(struct file *in, loff_t *ppos,
 		pgoff_t index;
 		size_t size;
 
-		if (*ppos >= i_size_read(inode))
+		isize = i_size_read(inode);
+		if (*ppos >= isize)
 			break;
 
 		index = *ppos >> PAGE_SHIFT;
@@ -3961,7 +3976,7 @@ static ssize_t shmem_file_splice_read(struct file *in, loff_t *ppos,
 		 * part of the page is not copied back to userspace (unless
 		 * another truncate extends the file - this is desired though).
 		 */
-		isize = i_size_read(inode);
+		isize = shmem_reread_isize(inode, folio, isize);
 		if (unlikely(*ppos >= isize))
 			break;
 		/*

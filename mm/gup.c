@@ -746,9 +746,13 @@ static struct page *follow_huge_pud(struct vm_area_struct *vma,
 
 	assert_spin_locked(pud_lockptr(mm, pudp));
 
+	page = vm_normal_page_pud(vma, addr, pud);
 	if ((flags & FOLL_WRITE) &&
-	    !can_follow_write_pud(pud, pfn_to_page(pfn), vma, flags))
+	    !can_follow_write_pud(pud, page, vma, flags))
 		return NULL;
+
+	if (!page)
+		return ERR_PTR((flags & FOLL_DUMP) ? -EFAULT : -EEXIST);
 
 	pfn += (addr & ~PUD_MASK) >> PAGE_SHIFT;
 	page = pfn_to_page(pfn);
@@ -797,16 +801,20 @@ static struct page *follow_huge_pmd(struct vm_area_struct *vma,
 
 	assert_spin_locked(pmd_lockptr(mm, pmd));
 
-	page = pmd_page(pmdval);
-	folio = page_folio(page);
-
+	page = vm_normal_page_pmd(vma, addr, pmdval);
 	if ((flags & FOLL_WRITE) &&
 	    !can_follow_write_pmd(pmdval, page, vma, flags))
 		return NULL;
 
-	/* Avoid dumping huge zero page */
-	if ((flags & FOLL_DUMP) && is_huge_zero_pmd(pmdval))
-		return ERR_PTR(-EFAULT);
+	if (!page) {
+		/* Avoid dumping the huge zero folio. */
+		if (flags & FOLL_DUMP)
+			return ERR_PTR(-EFAULT);
+		if (!is_huge_zero_pmd(pmdval))
+			return ERR_PTR(-EEXIST);
+		page = pmd_page(pmdval);
+	}
+	folio = page_folio(page);
 
 	if (pmd_protnone(*pmd) && !gup_can_follow_protnone(vma, flags))
 		return NULL;
@@ -2061,7 +2069,7 @@ int __mm_populate(unsigned long start, unsigned long len, int ignore_errors)
 		 */
 		ret = populate_vma_page_range(vma, nstart, nend, &locked);
 		if (ret < 0) {
-			if (ignore_errors) {
+			if (ignore_errors && ret != -EINTR) {
 				ret = 0;
 				continue;	/* continue at next VMA */
 			}
@@ -2914,13 +2922,16 @@ static bool gup_fast_folio_allowed(struct folio *folio, unsigned int flags)
 	 * determine whether the folio is file-backed, so a long-term writable
 	 * pin must fall back to the slow path.
 	 *
-	 * Otherwise, a NULL mapping proves this is not a secretmem folio
-	 * (secretmem folios always have a valid mapping to the secretmem
-	 * inode's address_space), so in that case, we can continue with the
-	 * fast path.
+	 * Otherwise, a folio that is still mapped cannot be a secretmem folio,
+	 * as truncation unmaps folios before clearing their mapping.
 	 */
-	if (!mapping)
-		return !reject_file_backed;
+	if (!mapping) {
+		if (reject_file_backed)
+			return false;
+		/* Pairs with the fully-ordered atomic in __folio_remove_rmap(). */
+		smp_rmb();
+		return folio_mapped(folio);
+	}
 
 	/* Anonymous folios pose no problem. */
 	mapping_flags = (unsigned long)mapping & FOLIO_MAPPING_FLAGS;
@@ -3679,6 +3690,14 @@ long memfd_pin_folios(struct file *memfd, loff_t start, loff_t end,
 					folio_unlock(folio);
 					start_idx = retry_idx;
 					break;
+				}
+
+				/* Never return overlapping folios. */
+				if (unlikely(nr_folios && folio->index != retry_idx)) {
+					folio_unlock(folio);
+					folio_batch_release(&fbatch);
+					ret = -EBUSY;
+					goto err;
 				}
 
 				ret = try_grab_folio(folio, 1, FOLL_PIN);

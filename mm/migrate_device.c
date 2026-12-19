@@ -5,6 +5,7 @@
  * Originally written by Jérôme Glisse.
  */
 #include <linux/export.h>
+#include <linux/ksm.h>
 #include <linux/memremap.h>
 #include <linux/migrate.h>
 #include <linux/mm.h>
@@ -73,6 +74,11 @@ static int migrate_vma_collect_hole(unsigned long start,
 	return 0;
 }
 
+static struct folio *fault_page_folio(struct page *fault_page)
+{
+	return fault_page ? page_folio(fault_page) : NULL;
+}
+
 /**
  * migrate_vma_split_folio() - Helper function to split a THP folio
  * @folio: the folio to split
@@ -86,8 +92,8 @@ static int migrate_vma_collect_hole(unsigned long start,
 static int migrate_vma_split_folio(struct folio *folio,
 				   struct page *fault_page)
 {
+	struct folio *fault_folio = fault_page_folio(fault_page);
 	int ret;
-	struct folio *fault_folio = fault_page ? page_folio(fault_page) : NULL;
 
 	/*
 	 * The lock and the reference of the fault handler stay with the
@@ -96,7 +102,10 @@ static int migrate_vma_split_folio(struct folio *folio,
 	if (folio == fault_folio)
 		return split_huge_page(fault_page);
 
-	folio_lock(folio);
+	if (!folio_trylock(folio)) {
+		folio_put(folio);
+		return -EAGAIN;
+	}
 	ret = split_folio(folio);
 	folio_unlock(folio);
 	folio_put(folio);
@@ -219,14 +228,17 @@ fallback:
 	spin_unlock(ptl);
 	if (!folio_test_large(folio))
 		goto done;
-	ret = split_folio(folio);
-	if (fault_folio != folio)
+	/*
+	 * migrate_vma_split_folio() expects folios other than the fault folio
+	 * to be referenced and unlocked.
+	 */
+	if (folio == fault_folio)
+		folio_put(folio);
+	else
 		folio_unlock(folio);
-	folio_put(folio);
-	if (ret)
+	if (migrate_vma_split_folio(folio, migrate->fault_page))
 		return migrate_vma_collect_skip(start, end, walk);
-	if (pmd_none(pmdp_get_lockless(pmdp)))
-		return migrate_vma_collect_hole(start, end, -1, walk);
+	return -EAGAIN;
 
 done:
 	return -ENOENT;
@@ -247,8 +259,7 @@ static int migrate_vma_collect_pmd(pmd_t *pmdp,
 
 again:
 	/* The fault page is in another folio once its folio has been split */
-	fault_folio = migrate->fault_page ?
-		page_folio(migrate->fault_page) : NULL;
+	fault_folio = fault_page_folio(migrate->fault_page);
 
 	/* [start, addr) is collected if we get here after splitting a folio */
 	if (pmd_trans_huge(*pmdp) || !pmd_present(*pmdp)) {
@@ -605,8 +616,7 @@ static unsigned long migrate_device_unmap(unsigned long *src_pfns,
 					  unsigned long npages,
 					  struct page *fault_page)
 {
-	struct folio *fault_folio = fault_page ?
-		page_folio(fault_page) : NULL;
+	struct folio *fault_folio = fault_page_folio(fault_page);
 	unsigned long i, restore = 0;
 	bool allow_drain = true;
 	unsigned long unmapped = 0;
@@ -714,6 +724,8 @@ static void migrate_vma_unmap(struct migrate_vma *migrate)
  * Returns: negative errno on failures, 0 when 0 or more pages were migrated
  * without an error.
  *
+ * The start and end of the range in @args must be page aligned.
+ *
  * Prepare to migrate a range of memory virtual address range by collecting all
  * the pages backing each virtual address in the range, saving them inside the
  * src array.  Then lock those pages and unmap them. Once the pages are locked
@@ -776,8 +788,9 @@ int migrate_vma_setup(struct migrate_vma *args)
 	const struct vm_area_struct *vma = args->vma;
 	long nr_pages = (args->end - args->start) >> PAGE_SHIFT;
 
-	args->start &= PAGE_MASK;
-	args->end &= PAGE_MASK;
+	if (WARN_ON_ONCE(!PAGE_ALIGNED(args->start) ||
+			 !PAGE_ALIGNED(args->end)))
+		return -EINVAL;
 	if (!vma)
 		return -EINVAL;
 	/* The migrate_vma page walk has no hugetlb support. */
@@ -961,17 +974,44 @@ abort:
 	return 0;
 }
 
-static int migrate_vma_split_unmapped_folio(struct migrate_vma *migrate,
-					    unsigned long idx, unsigned long addr,
-					    struct folio *folio)
+static bool migrate_vma_split_pmd_one(struct folio *folio,
+		struct vm_area_struct *vma, unsigned long addr, void *arg)
 {
+	DEFINE_FOLIO_VMA_WALK(pvmw, folio, vma, addr,
+			      PVMW_SYNC | PVMW_MIGRATION);
+
+	if (page_vma_mapped_walk(&pvmw)) {
+		if (!pvmw.pte)
+			split_huge_pmd_locked(vma, pvmw.address, pvmw.pmd, false);
+		page_vma_mapped_walk_done(&pvmw);
+	}
+	return true;
+}
+
+static int migrate_vma_split_unmapped_folio(struct migrate_vma *migrate,
+		unsigned long idx, struct folio *folio)
+{
+	struct folio *fault_folio = fault_page_folio(migrate->fault_page);
+	struct rmap_walk_control rwc = {
+		.rmap_one = migrate_vma_split_pmd_one,
+	};
 	unsigned long i;
 	unsigned long pfn;
 	unsigned long flags;
 	int ret = 0;
 
-	split_huge_pmd_address(migrate->vma, addr, false);
+	/* Process all PMD migration entries installed by try_to_migrate(). */
+	rmap_walk(folio, &rwc);
+
+	/*
+	 * The fault handler holds a reference on the fault folio. Drop our
+	 * reference for splitting.
+	 */
+	if (folio == fault_folio)
+		folio_put(folio);
 	ret = folio_split_unmapped(folio, 0);
+	if (folio == fault_folio)
+		folio_get(folio);
 	if (ret)
 		return ret;
 	migrate->src[idx] &= ~MIGRATE_PFN_COMPOUND;
@@ -992,8 +1032,7 @@ static int migrate_vma_insert_huge_pmd_page(struct migrate_vma *migrate,
 }
 
 static int migrate_vma_split_unmapped_folio(struct migrate_vma *migrate,
-					    unsigned long idx, unsigned long addr,
-					    struct folio *folio)
+		unsigned long idx, struct folio *folio)
 {
 	return 0;
 }
@@ -1142,6 +1181,7 @@ static void migrate_vma_insert_page(struct migrate_vma *migrate,
 	if (flush) {
 		flush_cache_page(vma, addr, pte_pfn(orig_pte));
 		ptep_clear_flush(vma, addr, ptep);
+		ksm_might_unmap_zero_page(mm, orig_pte);
 	}
 	set_pte_at(mm, addr, ptep, entry);
 	update_mmu_cache(vma, addr, ptep);
@@ -1163,7 +1203,6 @@ static void __migrate_device_pages(unsigned long *src_pfns,
 	struct mmu_notifier_range range;
 	unsigned long i, j;
 	bool notified = false;
-	unsigned long addr;
 
 	for (i = 0; i < npages; ) {
 		struct page *newpage = migrate_pfn_to_page(dst_pfns[i]);
@@ -1237,8 +1276,7 @@ static void __migrate_device_pages(unsigned long *src_pfns,
 					goto next;
 				}
 				nr = 1 << folio_order(folio);
-				addr = migrate->start + i * PAGE_SIZE;
-				if (migrate_vma_split_unmapped_folio(migrate, i, addr, folio)) {
+				if (migrate_vma_split_unmapped_folio(migrate, i, folio)) {
 					src_pfns[i] &= ~(MIGRATE_PFN_MIGRATE |
 							 MIGRATE_PFN_COMPOUND);
 					goto next;
@@ -1357,8 +1395,7 @@ static void __migrate_device_finalize(unsigned long *src_pfns,
 				      unsigned long npages,
 				      struct page *fault_page)
 {
-	struct folio *fault_folio = fault_page ?
-		page_folio(fault_page) : NULL;
+	struct folio *fault_folio = fault_page_folio(fault_page);
 	unsigned long i;
 
 	for (i = 0; i < npages; i++) {
