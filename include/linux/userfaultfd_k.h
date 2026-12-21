@@ -237,6 +237,12 @@ static inline bool userfaultfd_huge_pmd_wp(struct vm_area_struct *vma,
 	return userfaultfd_wp(vma) && pmd_uffd(pmd);
 }
 
+static inline bool userfaultfd_huge_pud_wp(struct vm_area_struct *vma,
+					   pud_t pud)
+{
+	return userfaultfd_wp(vma) && pud_uffd(pud);
+}
+
 static inline bool userfaultfd_pte_rwp(struct vm_area_struct *vma,
 				       pte_t pte)
 {
@@ -389,6 +395,12 @@ static inline bool userfaultfd_pte_wp(struct vm_area_struct *vma,
 
 static inline bool userfaultfd_huge_pmd_wp(struct vm_area_struct *vma,
 					   pmd_t pmd)
+{
+	return false;
+}
+
+static inline bool userfaultfd_huge_pud_wp(struct vm_area_struct *vma,
+					   pud_t pud)
 {
 	return false;
 }
