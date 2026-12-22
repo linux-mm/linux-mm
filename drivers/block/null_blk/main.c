@@ -1969,6 +1969,7 @@ static int null_add_dev(struct nullb_device *dev)
 		.physical_block_size	= dev->blocksize,
 		.max_hw_sectors		= dev->max_sectors,
 		.dma_alignment		= 1,
+		.features		= BLK_FEAT_NON_PERSISTENT,
 	};
 
 	struct nullb *nullb;
