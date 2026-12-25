@@ -1270,7 +1270,10 @@ struct migration_target_control {
 	nodemask_t *nmask;
 	gfp_t gfp_mask;
 	enum migrate_reason reason;
+	int zone_idx;
 };
+
+#define MTC_NO_ZONE_CONSTRAINT (-1)
 
 /*
  * mm/filemap.c

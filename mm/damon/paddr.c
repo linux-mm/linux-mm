@@ -382,8 +382,15 @@ static unsigned long damon_pa_migrate(struct damon_region *r,
 		else
 			*sz_filter_passed += folio_size(folio) / addr_unit;
 
-		if (folio_nid(folio) == s->target_nid)
-			goto put_folio;
+		if (s->target_zone == DAMOS_NO_TARGET_ZONE) {
+			if (folio_nid(folio) == s->target_nid)
+				goto put_folio;
+		} else {
+			if ((s->target_nid == NUMA_NO_NODE ||
+			     folio_nid(folio) == s->target_nid) &&
+			    folio_zonenum(folio) == s->target_zone)
+				goto put_folio;
+		}
 		if (!folio_isolate_lru(folio))
 			goto put_folio;
 		node_stat_add_folio(folio, NR_ISOLATED_ANON +
@@ -393,7 +400,8 @@ put_folio:
 		addr = PFN_PHYS(folio_pfn(folio)) + folio_size(folio);
 		folio_put(folio);
 	}
-	applied = damon_migrate_pages(&folio_list, s->target_nid);
+	applied = damon_migrate_pages(&folio_list, s->target_nid,
+				      s->target_zone);
 	cond_resched();
 	s->last_applied = folio;
 	return damon_pa_core_addr(applied * PAGE_SIZE, addr_unit);

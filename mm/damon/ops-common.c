@@ -15,6 +15,12 @@
 #include "../internal.h"
 #include "ops-common.h"
 
+/*
+ * DAMON's "no destination zone" sentinel is passed straight through to
+ * migration_target_control::zone_idx, so the two must agree.
+ */
+static_assert(DAMOS_NO_TARGET_ZONE == MTC_NO_ZONE_CONSTRAINT);
+
 static bool damon_folio_acceptable(struct folio *folio, bool monitor)
 {
 	return folio_test_lru(folio) ||
@@ -417,7 +423,7 @@ bool damos_folio_filter_match(struct damos_filter *filter, struct folio *folio)
 
 static unsigned int __damon_migrate_folio_list(
 		struct list_head *migrate_folios, struct pglist_data *pgdat,
-		int target_nid)
+		int target_nid, int zone_idx)
 {
 	unsigned int nr_succeeded = 0;
 	struct migration_target_control mtc = {
@@ -429,9 +435,11 @@ static unsigned int __damon_migrate_folio_list(
 		.gfp_mask = (GFP_HIGHUSER_MOVABLE & ~__GFP_RECLAIM) |
 			__GFP_NOMEMALLOC | GFP_NOWAIT | __GFP_THISNODE,
 		.nid = target_nid,
+		.zone_idx = zone_idx,
 	};
 
-	if (pgdat->node_id == target_nid || target_nid == NUMA_NO_NODE)
+	if (zone_idx == MTC_NO_ZONE_CONSTRAINT &&
+	    (pgdat->node_id == target_nid || target_nid == NUMA_NO_NODE))
 		return 0;
 
 	if (list_empty(migrate_folios))
@@ -460,7 +468,7 @@ static void damon_putback_folio_list(struct list_head *folio_list)
 
 static unsigned int damon_migrate_folio_list(struct list_head *folio_list,
 						struct pglist_data *pgdat,
-						int target_nid)
+						int target_nid, int zone_idx)
 {
 	unsigned int nr_migrated = 0;
 	struct folio *folio;
@@ -487,7 +495,7 @@ keep:
 
 	/* Migrate folios selected for migration */
 	nr_migrated += __damon_migrate_folio_list(
-			&migrate_folios, pgdat, target_nid);
+			&migrate_folios, pgdat, target_nid, zone_idx);
 	/*
 	 * Folios that could not be migrated are still in @migrate_folios.  Add
 	 * those back on @folio_list
@@ -504,7 +512,8 @@ keep:
 	return nr_migrated;
 }
 
-unsigned long damon_migrate_pages(struct list_head *folio_list, int target_nid)
+unsigned long damon_migrate_pages(struct list_head *folio_list, int target_nid,
+				  int zone_idx)
 {
 	int nid;
 	unsigned long nr_migrated = 0;
@@ -533,13 +542,13 @@ unsigned long damon_migrate_pages(struct list_head *folio_list, int target_nid)
 
 		nr_migrated += damon_migrate_folio_list(&node_folio_list,
 							   NODE_DATA(nid),
-							   target_nid);
+							   target_nid, zone_idx);
 		nid = folio_nid(lru_to_folio(folio_list));
 	} while (!list_empty(folio_list));
 
 	nr_migrated += damon_migrate_folio_list(&node_folio_list,
 						   NODE_DATA(nid),
-						   target_nid);
+						   target_nid, zone_idx);
 
 	memalloc_noreclaim_restore(noreclaim_flag);
 
