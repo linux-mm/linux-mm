@@ -551,7 +551,12 @@ static inline bool pte_access_permitted(pte_t pte, bool write)
 
 static inline bool pte_user_accessible_page(struct mm_struct *mm, unsigned long addr, pte_t pte)
 {
-	return pte_present(pte) && pte_user(pte);
+	/*
+	 * An entry that pmdp_invalidate() and friends have marked
+	 * _PAGE_INVALID is still pte_present(), but it is no longer a
+	 * translation the MMU can use.
+	 */
+	return pte_hw_valid(pte) && pte_user(pte);
 }
 
 /*
