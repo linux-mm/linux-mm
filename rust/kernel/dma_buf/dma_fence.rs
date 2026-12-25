@@ -275,7 +275,7 @@ impl<T> From<AllocError> for CallbackError<T> {
 ///
 /// When the fence signals, the callback will be invoked.
 ///
-/// # Example
+/// # Examples
 ///
 /// ```rust
 /// use kernel::dma_buf::FenceCallback;
@@ -682,7 +682,6 @@ struct DriverFenceData<'a, T: Send + Sync + FenceContextOps> {
 /// }
 ///
 /// let fctx_data = FenceContextData::new();
-///
 ///
 /// let mut fctx = KBox::pin_init(
 ///     FenceContext::new(0, c"dummy_driver", c"dummy_timeline", fctx_data),
