@@ -256,18 +256,16 @@ again:
 
 		if (ret == -EAGAIN)
 			goto again;
-		if (ret == 0) {
-			if (unmapped)
-				flush_tlb_range(walk->vma, start, end);
+		if (ret == 0)
 			return 0;
-		}
 	}
 
-	ptep = pte_offset_map_lock(mm, pmdp, start, &ptl);
+	ptep = pte_offset_map_lock(mm, pmdp, addr, &ptl);
 	if (!ptep)
 		goto again;
 	lazy_mmu_mode_enable();
-	ptep += (addr - start) / PAGE_SIZE;
+	start = addr;
+	unmapped = 0;
 
 	for (; addr < end; addr += PAGE_SIZE, ptep++) {
 		struct dev_pagemap *pgmap;
@@ -312,16 +310,15 @@ again:
 				if (folio != fault_folio)
 					folio_get(folio);
 				lazy_mmu_mode_disable();
+				/* A zap and refault can replace our entries after unlock. */
+				if (unmapped)
+					flush_tlb_range(vma, start, addr);
 				pte_unmap_unlock(ptep, ptl);
 				ret = migrate_vma_split_folio(folio,
 							  migrate->fault_page);
 
-				if (ret) {
-					if (unmapped)
-						flush_tlb_range(walk->vma, start, end);
-
+				if (ret)
 					return migrate_vma_collect_skip(addr, end, walk);
-				}
 
 				goto again;
 			}
@@ -361,16 +358,15 @@ again:
 				if (folio != fault_folio)
 					folio_get(folio);
 				lazy_mmu_mode_disable();
+				/* A zap and refault can replace our entries after unlock. */
+				if (unmapped)
+					flush_tlb_range(vma, start, addr);
 				pte_unmap_unlock(ptep, ptl);
 				ret = migrate_vma_split_folio(folio,
 							  migrate->fault_page);
 
-				if (ret) {
-					if (unmapped)
-						flush_tlb_range(walk->vma, start, end);
-
+				if (ret)
 					return migrate_vma_collect_skip(addr, end, walk);
-				}
 
 				goto again;
 			}
@@ -939,6 +935,7 @@ static int migrate_vma_insert_huge_pmd_page(struct migrate_vma *migrate,
 	} else {
 		pgtable_trans_huge_deposit(vma->vm_mm, pmdp, pgtable);
 		mm_inc_nr_ptes(vma->vm_mm);
+		sync_tlb_flush_for_bbm_range(vma, addr, HPAGE_PMD_SIZE);
 	}
 	set_pmd_at(vma->vm_mm, addr, pmdp, entry);
 	update_mmu_cache_pmd(vma, addr, pmdp);
@@ -1142,6 +1139,8 @@ static void migrate_vma_insert_page(struct migrate_vma *migrate,
 	if (flush) {
 		flush_cache_page(vma, addr, pte_pfn(orig_pte));
 		ptep_clear_flush(vma, addr, ptep);
+	} else {
+		sync_tlb_flush_for_bbm_range(vma, addr, PAGE_SIZE);
 	}
 	set_pte_at(mm, addr, ptep, entry);
 	update_mmu_cache(vma, addr, ptep);

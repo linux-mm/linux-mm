@@ -450,7 +450,9 @@ static inline pte_t pte_advance_pfn(pte_t pte, unsigned long nr)
  *
  * When nr==1, initial state of pte may be present or not present, and new state
  * may be present or not present. When nr>1, initial state of all ptes must be
- * not present, and new state must be present.
+ * not present, and new state must be present. On architectures that require
+ * break-before-make, the caller must ensure that any TLB invalidation required
+ * for the replacement has completed before calling set_ptes().
  *
  * May be overridden by the architecture, or the architecture can define
  * set_pte() and PFN_PTE_SHIFT.
@@ -909,6 +911,33 @@ static inline pte_t get_and_clear_ptes(struct mm_struct *mm, unsigned long addr,
 {
 	return get_and_clear_full_ptes(mm, addr, ptep, nr, 0);
 }
+
+#ifndef restore_ptes
+/**
+ * restore_ptes - Restore a batch of PTEs after clearing them.
+ * @mm: Address space the pages are mapped into.
+ * @addr: Address of the first page in the range.
+ * @ptep: Page table pointer for the first entry.
+ * @pte: Unmodified PTE returned by the matching clear.
+ * @nr: Number of entries to restore.
+ *
+ * Restore the exact range cleared by get_and_clear_ptes() or by
+ * get_and_clear_full_ptes() with full set to 0. Pass the same @mm, @addr,
+ * @ptep and @nr as for the clear. All entries must still be non-present.
+ * Before the clear, the entries must have been identical apart from their
+ * PFNs and young and dirty bits.
+ *
+ * May be overridden by the architecture.
+ *
+ * Context: The caller holds the same page table lock continuously from the
+ * clear through the restore.
+ */
+static inline void restore_ptes(struct mm_struct *mm, unsigned long addr,
+		pte_t *ptep, pte_t pte, unsigned int nr)
+{
+	set_ptes(mm, addr, ptep, pte, nr);
+}
+#endif
 
 #ifndef clear_full_ptes
 /**
@@ -1715,6 +1744,7 @@ static inline pte_t modify_prot_start_ptes(struct vm_area_struct *vma,
  * @old_pte: Old page table entry (for the first entry) which is now cleared.
  * @pte: New page table entry to be set.
  * @nr: Number of entries.
+ * @full_range: True if same range covered by matching modify_prot_start_ptes().
  *
  * May be overridden by the architecture; otherwise, implemented as a simple
  * loop over ptep_modify_prot_commit().
@@ -1727,7 +1757,7 @@ static inline pte_t modify_prot_start_ptes(struct vm_area_struct *vma,
  */
 #ifndef modify_prot_commit_ptes
 static inline void modify_prot_commit_ptes(struct vm_area_struct *vma, unsigned long addr,
-		pte_t *ptep, pte_t old_pte, pte_t pte, unsigned int nr)
+		pte_t *ptep, pte_t old_pte, pte_t pte, unsigned int nr, bool full_range)
 {
 	int i;
 
