@@ -3007,6 +3007,9 @@ static unsigned int __sheaf_flush_main_batch(struct kmem_cache *s)
 
 	sheaf->size -= batch;
 	memcpy(objects, sheaf->objects + sheaf->size, batch * sizeof(void *));
+	if (IS_ENABLED(CONFIG_DEBUG_KMEMLEAK))
+		memset(sheaf->objects + sheaf->size, 0,
+		       batch * sizeof(void *));
 
 	remaining = sheaf->size;
 
@@ -3066,6 +3069,9 @@ static void sheaf_flush_unused(struct kmem_cache *s, struct slab_sheaf *sheaf)
 
 	__kmem_cache_free_bulk(s, sheaf->size, &sheaf->objects[0]);
 
+	if (IS_ENABLED(CONFIG_DEBUG_KMEMLEAK))
+		memset(sheaf->objects, 0, sheaf->size * sizeof(void *));
+
 	sheaf->size = 0;
 }
 
@@ -3088,6 +3094,7 @@ static bool __rcu_free_sheaf_prepare(struct kmem_cache *s,
 
 		if (unlikely(!slab_free_hook(s, p[i], free_flags))) {
 			p[i] = p[--sheaf->size];
+			kmemleak_erase(&p[sheaf->size]);
 			continue;
 		}
 
@@ -4965,6 +4972,7 @@ void *alloc_from_pcs(struct kmem_cache *s, gfp_t gfp, unsigned int alloc_flags, 
 	}
 
 	pcs->main->size--;
+	kmemleak_erase(&pcs->main->objects[pcs->main->size]);
 
 	local_unlock(&s->cpu_sheaves->lock);
 
@@ -5036,6 +5044,9 @@ do_alloc:
 
 	main->size -= batch;
 	memcpy(p, main->objects + main->size, batch * sizeof(void *));
+	if (IS_ENABLED(CONFIG_DEBUG_KMEMLEAK))
+		memset(main->objects + main->size, 0,
+		       batch * sizeof(void *));
 
 	local_unlock(&s->cpu_sheaves->lock);
 
@@ -5218,6 +5229,9 @@ static bool refill_sheaf_from_barn(struct kmem_cache *s,
 		memcpy(&sheaf->objects[sheaf->size], &src->objects[src->size],
 		       to_move * sizeof(void *));
 		sheaf->size += to_move;
+		if (IS_ENABLED(CONFIG_DEBUG_KMEMLEAK))
+			memset(&src->objects[src->size], 0,
+			       to_move * sizeof(void *));
 
 		if (src->size) {
 			barn->sheaf_partial = src;
@@ -5452,8 +5466,13 @@ int kmem_cache_refill_sheaf(struct kmem_cache *s, gfp_t gfp,
 			return __prefill_sheaf_pfmemalloc(s, sheaf, gfp);
 
 		if (!__kmem_cache_alloc_bulk(s, gfp, sheaf->capacity - sheaf->size,
-					     &sheaf->objects[sheaf->size]))
+					     &sheaf->objects[sheaf->size])) {
+			if (IS_ENABLED(CONFIG_DEBUG_KMEMLEAK))
+				memset(&sheaf->objects[sheaf->size], 0,
+				       (sheaf->capacity - sheaf->size) *
+				       sizeof(void *));
 			return -ENOMEM;
+		}
 		sheaf->size = sheaf->capacity;
 
 		return 0;
@@ -5500,8 +5519,10 @@ kmem_cache_alloc_from_sheaf_noprof(struct kmem_cache *s, gfp_t gfp,
 
 	ret = kfence_alloc(s, s->object_size, gfp);
 
-	if (likely(!ret))
+	if (likely(!ret)) {
 		ret = sheaf->objects[--sheaf->size];
+		kmemleak_erase(&sheaf->objects[sheaf->size]);
+	}
 
 	/* add __GFP_NOFAIL to force successful memcg charging */
 	slab_post_alloc_hook(s, gfp | __GFP_NOFAIL, 1, &ret, &ac);
