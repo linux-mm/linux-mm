@@ -922,13 +922,12 @@ static void delete_object_part(kmemleak_addr_t ptr, size_t size,
 	kmemleak_addr_t start, end;
 	unsigned long flags;
 
+	/*
+	 * Kmemleak is disabled if these fail but the original object must still
+	 * be removed as a scan in progress may access the memory being freed.
+	 */
 	object_l = __alloc_object(GFP_KERNEL);
-	if (!object_l)
-		return;
-
 	object_r = __alloc_object(GFP_KERNEL);
-	if (!object_r)
-		goto out;
 
 	raw_spin_lock_irqsave(&kmemleak_lock, flags);
 	object = __find_and_remove_object(ptr, 1, objflags);
@@ -937,16 +936,16 @@ static void delete_object_part(kmemleak_addr_t ptr, size_t size,
 
 	/*
 	 * Create one or two objects that may result from the memory block
-	 * split. Note that partial freeing is only done by free_bootmem() and
-	 * this happens before kmemleak_init() is called.
+	 * split.
 	 */
-	start = object->pointer;
-	end = object->pointer + object->size;
-	if ((ptr > start) &&
-	    !__link_object(object_l, start, ptr - start,
+	ptr = object_tree_addr(ptr, objflags);
+	start = object_tree_addr(object->pointer, objflags);
+	end = start + object->size;
+	if (object_l && ptr > start &&
+	    !__link_object(object_l, object->pointer, ptr - start,
 			   object->min_count, objflags))
 		object_l = NULL;
-	if ((ptr + size < end) &&
+	if (object_r && ptr + size < end &&
 	    !__link_object(object_r, ptr + size, end - ptr - size,
 			   object->min_count, objflags))
 		object_r = NULL;
@@ -962,7 +961,6 @@ unlock:
 #endif
 	}
 
-out:
 	if (object_l)
 		mem_pool_free(object_l);
 	if (object_r)
@@ -1235,7 +1233,7 @@ void __ref kmemleak_free_part(const void *ptr, size_t size)
 {
 	pr_debug("%s(0x%px)\n", __func__, ptr);
 
-	if (READ_ONCE(kmemleak_enabled) && ptr && !IS_ERR(ptr))
+	if (READ_ONCE(kmemleak_free_enabled) && ptr && !IS_ERR(ptr))
 		delete_object_part((unsigned long)ptr, size, 0);
 }
 EXPORT_SYMBOL_GPL(kmemleak_free_part);
@@ -1426,7 +1424,7 @@ void __ref kmemleak_free_part_phys(phys_addr_t phys, size_t size)
 {
 	pr_debug("%s(0x%px)\n", __func__, &phys);
 
-	if (READ_ONCE(kmemleak_enabled))
+	if (READ_ONCE(kmemleak_free_enabled))
 		delete_object_part(phys, size, OBJECT_PHYS);
 }
 EXPORT_SYMBOL(kmemleak_free_part_phys);
@@ -2267,7 +2265,9 @@ static int kmemleak_scan_thread(void *arg)
 	while (!kthread_should_stop()) {
 		signed long timeout = READ_ONCE(jiffies_scan_wait);
 
-		mutex_lock(&scan_mutex);
+		/* avoid deadlock with kthread_stop() callers holding scan_mutex */
+		if (mutex_lock_interruptible(&scan_mutex))
+			continue;
 		kmemleak_scan();
 		mutex_unlock(&scan_mutex);
 
@@ -2287,7 +2287,7 @@ static int kmemleak_scan_thread(void *arg)
  */
 static void start_scan_thread(void)
 {
-	if (scan_thread)
+	if (scan_thread || !READ_ONCE(kmemleak_enabled))
 		return;
 	scan_thread = kthread_run(kmemleak_scan_thread, NULL, "kmemleak");
 	if (IS_ERR(scan_thread)) {
@@ -2297,7 +2297,8 @@ static void start_scan_thread(void)
 }
 
 /*
- * Stop the automatic memory scanning thread.
+ * Stop the automatic memory scanning thread. This function must be called
+ * with the scan_mutex held.
  */
 static void stop_scan_thread(void)
 {
@@ -2602,9 +2603,9 @@ static void __kmemleak_do_cleanup(void)
  */
 static void kmemleak_do_cleanup(struct work_struct *work)
 {
+	mutex_lock(&scan_mutex);
 	stop_scan_thread();
 
-	mutex_lock(&scan_mutex);
 	/*
 	 * Once it is made sure that kmemleak_scan has stopped, it is safe to no
 	 * longer track object freeing. Ordering of the scan thread stopping and
@@ -2612,12 +2613,13 @@ static void kmemleak_do_cleanup(struct work_struct *work)
 	 * function.
 	 */
 	WRITE_ONCE(kmemleak_free_enabled, 0);
-	mutex_unlock(&scan_mutex);
 
+	/* scan_mutex prevents the report readers from walking the freed objects */
 	if (!kmemleak_found_leaks)
 		__kmemleak_do_cleanup();
 	else
 		pr_info("Kmemleak disabled without freeing internal data. Reclaim the memory with \"echo clear > /sys/kernel/debug/kmemleak\".\n");
+	mutex_unlock(&scan_mutex);
 }
 
 static DECLARE_WORK(cleanup_work, kmemleak_do_cleanup);
