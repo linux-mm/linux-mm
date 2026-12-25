@@ -28,14 +28,11 @@
  *     returns an opaque u64 handle. This is typically performed while the
  *     workload is still active to minimize the downtime during the
  *     actual reboot transition.
- *   - unpreserve(): Cleans up any resources allocated by .preserve(), called
- *     if the preservation process is aborted before the reboot (i.e. session is
- *     closed).
- *   - freeze(): A final pre-reboot opportunity to prepare the state for kexec.
- *     We are already in reboot syscall, and therefore userspace cannot mutate
- *     the file anymore.
- *   - unfreeze(): Undoes the actions of .freeze(), called if the live update
- *     is aborted after the freeze phase.
+ *   - unpreserve(): Releases resources allocated by .preserve() when an
+ *     uncommitted session is closed.
+ *   - freeze(): Prepares the file for kexec on explicit freeze or reboot.
+ *     Userspace may access the file during or after .freeze().
+ *   - unfreeze(): Undoes the actions of .freeze() on rollback.
  *   - retrieve(): Reconstructs the file in the new kernel from the preserved
  *     handle.
  *   - finish(): Performs final check and cleanup in the new kernel. After
@@ -48,10 +45,9 @@
  *    handler, calls its .preserve() operation, and creates an internal &struct
  *    luo_file to track the live state.
  *
- * 2. Freeze (Pre-Reboot): Just before the kexec, luo_file_freeze() is called.
- *    It iterates through all preserved files, calls their respective .freeze()
- *    operation, and serializes their final metadata (compatible string, token,
- *    and data handle) into a contiguous memory block for KHO.
+ * 2. Freeze: luo_file_freeze() calls each file's optional .freeze() callback
+ *    and saves the compatible string, token and data handle in preallocated
+ *    KHO blocks.
  *
  * 3. Deserialize: After kexec, luo_file_deserialize() runs when session gets
  *    deserialized (which is when /dev/liveupdate is first opened). It reads the
@@ -72,17 +68,13 @@
  *
  * File Preservation Lifecycle unhappy paths:
  *
- * 1. Abort Before Reboot: If the userspace agent aborts the live update
- *    process before calling reboot (e.g., by closing the session file
- *    descriptor), the session's release handler calls
- *    luo_file_unpreserve_files(). This invokes the .unpreserve() callback on
- *    all preserved files, ensuring all allocated resources are cleaned up and
- *    returning the system to a clean state.
+ * 1. Abort Before Reboot: Closing the last FD of an uncommitted session
+ *    unfreezes its files if needed, then unpreserves them. Committed sessions
+ *    survive closing the FD.
  *
- * 2. Freeze Failure: During the reboot() syscall, if any handler's .freeze()
- *    op fails, the .unfreeze() op is invoked on all previously *successful*
- *    freezes to roll back their state. The reboot() syscall then returns an
- *    error to userspace, canceling the live update.
+ * 2. Freeze Failure: LUO undoes successful freezes in the failing session.
+ *    At reboot, it also unfreezes earlier sessions frozen during that reboot
+ *    attempt. Sessions explicitly frozen by userspace stay frozen.
  *
  * 3. Finish Failure: In the new kernel, if a handler's .finish() op fails,
  *    the luo_file_finish() operation is aborted. LUO retains ownership of
@@ -365,6 +357,25 @@ void luo_file_unpreserve_files(struct luo_file_set *file_set)
 	kho_block_set_destroy(&file_set->block_set);
 }
 
+/**
+ * luo_file_serialize_flbs - Serialize FLBs for all preserved files in a file_set.
+ * @file_set: The file_set being serialized.
+ *
+ * Context: Caller holds the outgoing session header rwsem for write and
+ *          the owning session's mutex.
+ */
+void luo_file_serialize_flbs(struct luo_file_set *file_set)
+{
+	struct luo_file *luo_file;
+
+	if (!file_set->count)
+		return;
+
+	guard(rwsem_read)(&luo_register_rwlock);
+	list_for_each_entry(luo_file, &file_set->files_list, list)
+		luo_flb_file_serialize(luo_file->fh);
+}
+
 static int luo_file_freeze_one(struct luo_file_set *file_set,
 			       struct luo_file *luo_file)
 {
@@ -423,39 +434,18 @@ static void __luo_file_unfreeze(struct luo_file_set *file_set,
 
 /**
  * luo_file_freeze - Freezes all preserved files and serializes their metadata.
- * @file_set:     The file_set whose files are to be frozen.
- * @file_set_ser: Where to put the serialized file_set.
+ * @file_set: The file_set whose files are to be frozen.
  *
- * This function is called from the reboot() syscall path, just before the
- * kernel transitions to the new image via kexec. Its purpose is to perform the
- * final preparation and serialization of all preserved files in the file_set.
+ * Visit files in preservation order. Call each handler's optional .freeze()
+ * callback before saving its compatible string, token and final data handle
+ * in @file_set->block_set. Handlers must not assume the file is quiescent.
  *
- * It iterates through each preserved file in FIFO order (the order of
- * preservation) and performs two main actions:
+ * On failure, undo successful freezes in this file set and clear its blocks.
  *
- * 1. Freezes the File: It calls the handler's .freeze() callback for each
- *    file. This gives the handler a final opportunity to quiesce the device or
- *    prepare its state for the upcoming reboot. The handler may update its
- *    private data handle during this step.
- *
- * 2. Serializes Metadata: After a successful freeze, it copies the final file
- *    metadata—the handler's compatible string, the user token, and the final
- *    private data handle—into the pre-allocated contiguous memory buffer
- *    (file_set->files) that will be handed over to the next kernel via KHO.
- *
- * Error Handling (Rollback):
- * This function is atomic. If any handler's .freeze() operation fails, the
- * entire live update is aborted. The __luo_file_unfreeze() helper is
- * immediately called to invoke the .unfreeze() op on all files that were
- * successfully frozen before the point of failure, rolling them back to a
- * running state. The function then returns an error, causing the reboot()
- * syscall to fail.
- *
- * Context: Called only from the liveupdate_reboot() path.
+ * Context: Caller holds the session mutex.
  * Return: 0 on success, or a negative errno on failure.
  */
-int luo_file_freeze(struct luo_file_set *file_set,
-		    struct luo_file_set_ser *file_set_ser)
+int luo_file_freeze(struct luo_file_set *file_set)
 {
 	struct luo_file *luo_file;
 	struct kho_block_set_it it;
@@ -489,9 +479,6 @@ int luo_file_freeze(struct luo_file_set *file_set,
 		file_ser->token = luo_file->token;
 	}
 
-	file_set_ser->count = file_set->count;
-	file_set_ser->files = kho_block_set_head_pa(&file_set->block_set);
-
 	return 0;
 
 err_unfreeze:
@@ -501,29 +488,21 @@ err_unfreeze:
 }
 
 /**
- * luo_file_unfreeze - Unfreezes all files in a file_set and clear serialization
- * @file_set:     The file_set whose files are to be unfrozen.
- * @file_set_ser: Serialized file_set.
+ * luo_file_unfreeze - Undo a successful luo_file_freeze().
+ * @file_set: The file set to unfreeze.
  *
- * This function rolls back the state of all files in a file_set after the
- * freeze phase has begun but must be aborted. It is the counterpart to
- * luo_file_freeze().
+ * Call each handler's optional .unfreeze() callback and clear the serialized
+ * entries. LUO does this on reboot rollback, if a one-step commit fails,
+ * or before unpreserving files when a frozen, uncommitted session is closed.
  *
- * It invokes the __luo_file_unfreeze() helper with a NULL argument, which
- * signals the helper to iterate through all files in the file_set and call
- * their respective .unfreeze() handler callbacks.
- *
- * Context: This is called when the live update is aborted during
- *          the reboot() syscall, after luo_file_freeze() has been called.
+ * Context: Caller holds the session mutex.
  */
-void luo_file_unfreeze(struct luo_file_set *file_set,
-		       struct luo_file_set_ser *file_set_ser)
+void luo_file_unfreeze(struct luo_file_set *file_set)
 {
 	if (!file_set->count)
 		return;
 
 	__luo_file_unfreeze(file_set, NULL);
-	memset(file_set_ser, 0, sizeof(*file_set_ser));
 }
 
 /**
