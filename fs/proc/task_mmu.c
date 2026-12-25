@@ -1630,7 +1630,22 @@ static void clear_soft_dirty(struct vm_area_struct *vma, unsigned long addr,
 		ptent = pte_clear_soft_dirty(ptent);
 		ptep_modify_prot_commit(vma, addr, pte, old_pte, ptent);
 	} else {
-		ptent = pte_swp_clear_soft_dirty(ptent);
+		const softleaf_t entry = softleaf_from_pte(ptent);
+
+		/*
+		 * A writable entry would come back as a writable PTE without
+		 * the soft-dirty bit, and writes would no longer fault: make
+		 * it readable, as change_softleaf_pte() does.
+		 */
+		if (softleaf_is_writable(entry)) {
+			const bool uffd = pte_swp_uffd(ptent);
+
+			ptent = softleaf_to_pte(softleaf_mkreadable(entry));
+			if (uffd)
+				ptent = pte_swp_mkuffd(ptent);
+		} else {
+			ptent = pte_swp_clear_soft_dirty(ptent);
+		}
 		set_pte_at(vma->vm_mm, addr, pte, ptent);
 	}
 }
