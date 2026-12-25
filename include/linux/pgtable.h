@@ -2161,6 +2161,11 @@ static inline int pmd_protnone(pmd_t pmd)
 	return 0;
 }
 
+static inline int pud_protnone(pud_t pud)
+{
+	return 0;
+}
+
 #ifndef PAGE_NONE
 #define PAGE_NONE ({ BUILD_BUG(); (pgprot_t){0}; })
 #endif

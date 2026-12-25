@@ -534,6 +534,11 @@ static inline int pmd_protnone(pmd_t pmd)
 {
 	return pte_protnone(pmd_pte(pmd));
 }
+
+static inline int pud_protnone(pud_t pud)
+{
+	return pte_protnone(pud_pte(pud));
+}
 #endif /* CONFIG_ARCH_HAS_PTE_PROTNONE */
 
 #define pmd_present(pmd)	pte_present(pmd_pte(pmd))
@@ -594,6 +599,9 @@ static inline pmd_t pmd_mkspecial(pmd_t pmd)
 #define pud_mkwrite_novma(pud)	pte_pud(pte_mkwrite_novma(pud_pte(pud)))
 #define pud_mkvalid_k(pud)	pte_pud(pte_mkvalid_k(pud_pte(pud)))
 #define pud_write(pud)		pte_write(pud_pte(pud))
+#ifdef CONFIG_HAVE_ARCH_USERFAULTFD_WP
+#define pud_uffd(pud)		pte_uffd(pud_pte(pud))
+#endif /* CONFIG_HAVE_ARCH_USERFAULTFD_WP */
 
 static inline pud_t pud_mkhuge(pud_t pud)
 {
