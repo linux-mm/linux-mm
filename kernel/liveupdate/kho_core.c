@@ -10,11 +10,13 @@
 
 #define pr_fmt(fmt) "KHO: " fmt
 
+#include <linux/build_bug.h>
 #include <linux/cleanup.h>
 #include <linux/cma.h>
 #include <linux/crash_dump.h>
 #include <linux/kmemleak.h>
 #include <linux/count_zeros.h>
+#include <linux/gfp.h>
 #include <linux/kasan.h>
 #include <linux/kexec.h>
 #include <linux/kexec_handover.h>
@@ -26,11 +28,14 @@
 #include <linux/list.h>
 #include <linux/memblock.h>
 #include <linux/page-isolation.h>
+#include <linux/sched.h>
 #include <linux/sort.h>
 #include <linux/unaligned.h>
 #include <linux/vmalloc.h>
+#include <linux/vmstat.h>
 
 #include <asm/early_ioremap.h>
+#include <asm/fixmap.h>
 
 /*
  * KHO is tightly coupled with mm init and needs access to some of mm
@@ -50,6 +55,7 @@
  */
 #define BOOTMEM_ALIGNMENT_BYTES (PAGE_SIZE * MAX_ORDER_NR_PAGES)
 static_assert(BOOTMEM_ALIGNMENT_BYTES >= CMA_MIN_ALIGNMENT_BYTES);
+static_assert(NR_FIX_BTMAPS * PAGE_SIZE >= KHO_BOOTMEM_MAX_BYTES);
 
 /* The magic token for preserved pages */
 #define KHO_PAGE_MAGIC 0x4b484f50U /* ASCII for 'KHOP' */
@@ -1560,6 +1566,12 @@ void *kho_restore_vmalloc(const struct kho_vmalloc *preservation)
 	if (err)
 		goto err_free_vm_area;
 
+	/* Balance vm_area_free_pages() when the restored mapping is freed. */
+	for (unsigned long i = 0; i < total_pages; i++) {
+		mod_lruvec_page_state(pages[i], NR_VMALLOC, 1);
+		cond_resched();
+	}
+
 	area->nr_pages = total_pages;
 	area->pages = pages;
 
@@ -1575,6 +1587,7 @@ void *kho_restore_vmalloc(const struct kho_vmalloc *preservation)
 err_free_vm_area:
 	free_vm_area(area);
 err_free_pages_array:
+	free_pages_bulk(pages, idx);
 	kvfree(pages);
 	return NULL;
 }
@@ -2049,12 +2062,19 @@ void __init kho_memory_init(void)
 void __init kho_populate(phys_addr_t fdt_phys, u64 fdt_len,
 			 phys_addr_t bootmem_phys, u64 bootmem_len)
 {
-	unsigned int bootmem_cnt = bootmem_len / sizeof(*kho_bootmem);
+	unsigned int bootmem_cnt;
 	struct kho_bootmem *bootmem = NULL;
 	phys_addr_t mem_map_phys;
 	void *fdt = NULL;
 	bool populated = false;
 	int err;
+
+	if (!kho_bootmem_valid(bootmem_phys, bootmem_len)) {
+		pr_warn("invalid bootmem array at %pa (size %llu)\n",
+			&bootmem_phys, bootmem_len);
+		goto report;
+	}
+	bootmem_cnt = bootmem_len / sizeof(*kho_bootmem);
 
 	/* Validate the input FDT */
 	fdt = early_memremap(fdt_phys, fdt_len);

@@ -258,7 +258,7 @@ static void handle_mem_options(void)
 
 		if (!strcmp(param, "memmap")) {
 			mem_avoid_memmap(val);
-		} else if (IS_ENABLED(CONFIG_X86_64) && strstr(param, "hugepages")) {
+		} else if (IS_ENABLED(CONFIG_X86_64) && val && strstr(param, "hugepages")) {
 			parse_gb_huge_pages(param, val);
 		} else if (!strcmp(param, "mem")) {
 			char *p = val;
@@ -564,6 +564,10 @@ static void __process_mem_region(struct mem_vector *entry,
 
 	/* Give up if slot area array is full. */
 	while (slot_area_index < MAX_SLOT_AREA) {
+		/* ALIGN() can wrap an out-of-range start to zero. */
+		if (region.start >= region_end)
+			return;
+
 		/* Potentially raise address to meet alignment needs. */
 		region.start = ALIGN(region.start, CONFIG_PHYSICAL_ALIGN);
 
@@ -780,7 +784,12 @@ static bool process_kho_entries(unsigned long minimum, unsigned long image_size)
 	ptr = (struct setup_data *)(unsigned long)boot_params_ptr->hdr.setup_data;
 	while (ptr) {
 		if (ptr->type == SETUP_KEXEC_KHO) {
+			if (ptr->len < sizeof(*kho))
+				return true;
 			kho = (struct kho_data *)(unsigned long)ptr->data;
+			/* Do not fall back to unrestricted placement on bad data. */
+			if (!kho_bootmem_valid(kho->bootmem_addr, kho->bootmem_size))
+				return true;
 			kho_bootmem = (void *)(unsigned long)kho->bootmem_addr;
 			nr_areas = kho->bootmem_size / sizeof(*kho_bootmem);
 			break;
