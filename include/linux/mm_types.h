@@ -1602,6 +1602,7 @@ struct vma_iterator {
 		.mas = {						\
 			.tree = &(__mm)->mm_mt,				\
 			.index = __addr,				\
+			.last = __addr,					\
 			.node = NULL,					\
 			.status = ma_start,				\
 		},							\
