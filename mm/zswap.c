@@ -839,7 +839,8 @@ static void zswap_set_acomp_req_callback(struct acomp_req *req,
 }
 
 static int zswap_acomp_req_init(struct zswap_acomp_req *areq,
-				struct crypto_acomp *acomp)
+				struct crypto_acomp *acomp,
+				bool comp_req)
 {
 	/* acomp_request_alloc() returns NULL in case of an error. */
 	areq->req = acomp_request_alloc(acomp);
@@ -848,6 +849,15 @@ static int zswap_acomp_req_init(struct zswap_acomp_req *areq,
 
 	crypto_init_wait(&areq->wait);
 	zswap_set_acomp_req_callback(areq->req, &areq->wait);
+
+	/*
+	 * For compression requests, this should be called after
+	 * acomp_request_set_callback(), which initializes req->unit_size to 0.
+	 * Since crypto_acomp doesn't support batch decompression yet, leave the
+	 * req->unit_size as 0 for the async decompression request.
+	 */
+	if (comp_req)
+		acomp_request_set_unit_size(areq->req, PAGE_SIZE);
 
 	mutex_init(&areq->mutex);
 	return 0;
@@ -884,13 +894,13 @@ static int zswap_cpu_comp_prepare(unsigned int cpu, struct hlist_node *node)
 		goto fail;
 	}
 
-	ret = zswap_acomp_req_init(&acomp_ctx->comp.areq, acomp_ctx->acomp);
+	ret = zswap_acomp_req_init(&acomp_ctx->comp.areq, acomp_ctx->acomp, true);
 	if (ret)
 		goto req_fail;
 
 	/* Skip the per-CPU request when decompression can use the stack. */
 	if (acomp_is_async(acomp_ctx->acomp)) {
-		ret = zswap_acomp_req_init(&acomp_ctx->decomp, acomp_ctx->acomp);
+		ret = zswap_acomp_req_init(&acomp_ctx->decomp, acomp_ctx->acomp, false);
 		if (ret)
 			goto req_fail;
 	}
