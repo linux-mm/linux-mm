@@ -38,6 +38,8 @@
 #include <linux/xarray.h>
 #include <linux/list_lru.h>
 #include <linux/zsmalloc.h>
+#include <linux/prefetch.h>
+#include <linux/log2.h>
 
 #include "swap.h"
 #include "internal.h"
@@ -149,10 +151,22 @@ struct zswap_acomp_req {
 	struct mutex mutex;
 };
 
-/* The compression mutex also protects the output buffer. */
+/*
+ * The compression mutex also protects the output buffer(s).
+ *
+ * @compr_batch_size: The max batch size of the compression algorithm,
+ *                    bounded by ZSWAP_MAX_BATCH_SIZE.
+ *
+ * @sgl: Array of ZSWAP_MAX_BATCH_SIZE scatterlists for batch compression.
+ *       As part of the zswap_pool's per-CPU "struct crypto_acomp_ctx", each
+ *       scatterlist in @sgl is statically mapped to the dst @buffers at pool
+ *       creation time for fast per-CPU processing of batch compressed data.
+ */
 struct zswap_comp_ctx {
 	struct zswap_acomp_req areq;
-	u8 *buffer;
+	u8 compr_batch_size;
+	struct scatterlist sgl[ZSWAP_MAX_BATCH_SIZE];
+	u8 *buffers[ZSWAP_MAX_BATCH_SIZE];
 };
 
 /* Separate requests, so that decompression does not wait for compression. */
@@ -288,6 +302,8 @@ static void __zswap_pool_empty(struct percpu_ref *ref);
 
 static void acomp_ctx_free(struct crypto_acomp_ctx *acomp_ctx)
 {
+	u8 i;
+
 	if (!acomp_ctx)
 		return;
 
@@ -306,8 +322,12 @@ static void acomp_ctx_free(struct crypto_acomp_ctx *acomp_ctx)
 
 	acomp_ctx->acomp = NULL;
 
-	kfree(acomp_ctx->comp.buffer);
-	acomp_ctx->comp.buffer = NULL;
+	for (i = 0; i < ZSWAP_MAX_BATCH_SIZE; ++i) {
+		kfree(acomp_ctx->comp.buffers[i]);
+		acomp_ctx->comp.buffers[i] = NULL;
+	}
+
+	acomp_ctx->comp.compr_batch_size = 0;
 }
 
 static struct zswap_pool *zswap_pool_create(char *compressor)
@@ -867,7 +887,11 @@ static int zswap_cpu_comp_prepare(unsigned int cpu, struct hlist_node *node)
 {
 	struct zswap_pool *pool = hlist_entry(node, struct zswap_pool, node);
 	struct crypto_acomp_ctx *acomp_ctx = per_cpu_ptr(pool->acomp_ctx, cpu);
+	int nid = cpu_to_node(cpu);
 	int ret = -ENOMEM;
+	u8 i, batch_size;
+
+	BUILD_BUG_ON(!is_power_of_2(ZSWAP_MAX_BATCH_SIZE));
 
 	/*
 	 * To handle cases where the CPU goes through online-offline-online
@@ -878,15 +902,11 @@ static int zswap_cpu_comp_prepare(unsigned int cpu, struct hlist_node *node)
 		return 0;
 	}
 
-	acomp_ctx->comp.buffer = kmalloc_node(PAGE_SIZE, GFP_KERNEL, cpu_to_node(cpu));
-	if (!acomp_ctx->comp.buffer)
-		return ret;
-
 	/*
 	 * In case of an error, crypto_alloc_acomp_node() returns an
 	 * error pointer, never NULL.
 	 */
-	acomp_ctx->acomp = crypto_alloc_acomp_node(pool->tfm_name, 0, 0, cpu_to_node(cpu));
+	acomp_ctx->acomp = crypto_alloc_acomp_node(pool->tfm_name, 0, 0, nid);
 	if (IS_ERR(acomp_ctx->acomp)) {
 		pr_err("could not alloc crypto acomp %s : %pe\n",
 				pool->tfm_name, acomp_ctx->acomp);
@@ -894,9 +914,46 @@ static int zswap_cpu_comp_prepare(unsigned int cpu, struct hlist_node *node)
 		goto fail;
 	}
 
+	/*
+	 * Constrain the crypto algorithm's batch size by ZSWAP_MAX_BATCH_SIZE,
+	 * store this in the per-CPU zswap_comp_ctx's @compr_batch_size.
+	 */
+	batch_size = min(ZSWAP_MAX_BATCH_SIZE,
+			 crypto_acomp_batch_size(acomp_ctx->acomp));
+
+	/*
+	 * Only support power-of-2 compression batch sizes. Fall back to the
+	 * nearest smaller power-of-2 if the crypto algorithm's batch size does
+	 * not meet this criterion.
+	 */
+	batch_size = batch_size ? rounddown_pow_of_two(batch_size) : 1;
+	acomp_ctx->comp.compr_batch_size = batch_size;
+
 	ret = zswap_acomp_req_init(&acomp_ctx->comp.areq, acomp_ctx->acomp, true);
 	if (ret)
 		goto req_fail;
+
+	/*
+	 * Allocate ZSWAP_MAX_BATCH_SIZE dst buffers for all compressors.
+	 */
+	for (i = 0; i < ZSWAP_MAX_BATCH_SIZE; ++i) {
+		acomp_ctx->comp.buffers[i] = kmalloc_node(PAGE_SIZE, GFP_KERNEL, nid);
+		if (!acomp_ctx->comp.buffers[i]) {
+			ret = -ENOMEM;
+			goto fail;
+		}
+	}
+
+	/* Set up scatterlist END markers for batch compression. */
+	for (i = 0; i < ZSWAP_MAX_BATCH_SIZE; i += batch_size)
+		sg_init_table(acomp_ctx->comp.sgl + i, batch_size);
+
+	/*
+	 * Statically map the per-CPU destination buffers to the per-CPU
+	 * SG lists; crucial for performance.
+	 */
+	for (i = 0; i < ZSWAP_MAX_BATCH_SIZE; ++i)
+		sg_set_buf(&acomp_ctx->comp.sgl[i], acomp_ctx->comp.buffers[i], PAGE_SIZE);
 
 	/* Skip the per-CPU request when decompression can use the stack. */
 	if (acomp_is_async(acomp_ctx->acomp)) {
@@ -914,88 +971,265 @@ fail:
 	return ret;
 }
 
-static bool zswap_compress(struct folio *folio, long index,
-			   struct zswap_entry *entry, struct zswap_pool *pool)
+static noinline void zswap_compress_fail_account(struct scatterlist *dst_sg,
+						 u8 nr_batch_pages,
+						 int err)
 {
-	struct zswap_comp_ctx *comp_ctx;
-	struct scatterlist input, output;
-	int comp_ret = 0, alloc_ret = 0;
-	unsigned int dlen = PAGE_SIZE;
-	gfp_t gfp;
-	u8 *dst;
-	bool mapped = false;
-
-	comp_ctx = &raw_cpu_ptr(pool->acomp_ctx)->comp;
-	mutex_lock(&comp_ctx->areq.mutex);
-
-	dst = comp_ctx->buffer;
-	sg_init_table(&input, 1);
-	sg_set_folio(&input, folio, PAGE_SIZE, index * PAGE_SIZE);
-
-	sg_init_one(&output, dst, PAGE_SIZE);
-	acomp_request_set_params(comp_ctx->areq.req, &input, &output,
-				 PAGE_SIZE, dlen);
+	bool dlen_err = false;
+	u8 i;
 
 	/*
-	 * it maybe looks a little bit silly that we send an asynchronous request,
-	 * then wait for its completion synchronously. This makes the process look
-	 * synchronous in fact.
-	 * Theoretically, acomp supports users send multiple acomp requests in one
-	 * acomp instance, then get those requests done simultaneously. but in this
-	 * case, zswap actually does store and load page by page, there is no
-	 * existing method to send the second page before the first page is done
-	 * in one thread doing zswap.
-	 * but in different threads running on different cpu, we have different
-	 * acomp instance, and compression and decompression use separate
-	 * requests, so multiple threads can do (de)compression in parallel.
+	 * When zswap writeback is not enabled for @folio, we count only the
+	 * first occurrence of (!sg->length || sg->length > (int)PAGE_SIZE) in
+	 * the zswap rejection counters. All other cases of negative error codes
+	 * written by batching compressors into the sg->lengths for the batch
+	 * are counted in the rejection counters. This meets/exceeds the
+	 * existing accounting accuracy of compress errors for a folio before it
+	 * is rejected by zswap.
 	 */
-	comp_ret = crypto_wait_req(crypto_acomp_compress(comp_ctx->areq.req),
-				   &comp_ctx->areq.wait);
-	dlen = comp_ctx->areq.req->dlen;
-	if (!comp_ret) {
-		if (dlen == PAGE_SIZE)
-			comp_ret = -ENOSPC;
-		else if (WARN_ON_ONCE(!dlen || dlen > PAGE_SIZE))
-			comp_ret = -EINVAL;
+	for (i = 0; i < nr_batch_pages; ++i) {
+		int dlen = (int)dst_sg[i].length;
+
+		if (dlen < 0) {
+			dlen_err = true;
+			if (dlen == -ENOSPC)
+				zswap_reject_compress_poor++;
+			else
+				zswap_reject_compress_fail++;
+		}
 	}
 
 	/*
-	 * If a page cannot be compressed into a size smaller than PAGE_SIZE,
-	 * save the content as is without a compression, to keep the LRU order
-	 * of writebacks.  If writeback is disabled, reject the page since it
-	 * only adds metadata overhead.  swap_writeout() will put the page back
-	 * to the active LRU list in the case.
+	 * For cases where crypto_acomp_compress() fails before setting
+	 * sg->lengths.
 	 */
-	if (comp_ret) {
-		if (!folio_memcg_zswap_writeback_enabled(folio))
-			goto unlock;
+	if (!dlen_err) {
+		if (err == -ENOSPC)
+			zswap_reject_compress_poor++;
+		else
+			zswap_reject_compress_fail++;
+	}
+}
 
-		comp_ret = 0;
-		dlen = PAGE_SIZE;
-		dst = kmap_local_folio(folio, index * PAGE_SIZE);
-		mapped = true;
+/*
+ * zswap_compress() batching implementation for sequential and batching
+ * compressors.
+ *
+ * Description:
+ * ============
+ * Compress multiple @nr_pages in @folio starting from the
+ * @folio_start index in batches of @nr_batch_pages; the latter
+ * representing the lesser of the @nr_pages to be batch compressed and the
+ * compressor's batch size.
+ *
+ * @nr_pages can be in (1, ZSWAP_MAX_BATCH_SIZE] even if the compressor does
+ * not support batching. For order-0 folio stores, @nr_pages is 1.
+ *
+ * If @nr_batch_pages is 1, each page is compressed sequentially.
+ *
+ * If @nr_batch_pages is > 1, the compressor may use batching to optimize
+ * compression.
+ *
+ * Error handling is minimal, mostly to update zswap statistics, with catch-all
+ * cleanup for the batch occurring in the @store_pages_failed label in
+ * zswap_store_pages().
+ *
+ * If batch compression is successful, the store processing that needs to happen
+ * post-compression will occur in batches of @nr_pages.
+ */
+static bool zswap_compress(struct folio *folio,
+			   unsigned long folio_start,
+			   u8 nr_pages,
+			   bool *wb_enabled,
+			   struct zswap_comp_ctx *comp_ctx)
+{
+	struct scatterlist *dst_sg, *mod_sg_end = NULL;
+	u8 nr_batch_pages, batch_start, i;
+	bool dlen_err;
+	int err;
+
+	/*
+	 * Need to handle the per-CPU comp_ctx's compressor batch size being
+	 * larger than a non-0 (@nr_pages modulo @comp_ctx->compr_batch_size).
+	 * Locally mark the end of the last @comp_ctx->sgl[] that this store
+	 * batch will use, and unmark it before returning.
+	 */
+	if (unlikely(comp_ctx->compr_batch_size > 1)) {
+		struct scatterlist *last_sg = &comp_ctx->sgl[nr_pages - 1];
+
+		if (!sg_is_last(last_sg)) {
+			sg_mark_end(last_sg);
+			mod_sg_end = last_sg;
+		}
 	}
 
-	gfp = GFP_NOWAIT | __GFP_NORETRY | __GFP_HIGHMEM | __GFP_MOVABLE;
-	alloc_ret = zs_store(pool->zs_pool, &entry->handle, dst, dlen, gfp,
-			     folio_nid(folio));
-	if (alloc_ret)
-		goto unlock;
+	/*
+	 * @nr_batch_pages is constrained by the compressor's batch size
+	 * and the @nr_pages in this store batch.
+	 */
+	nr_batch_pages = min(comp_ctx->compr_batch_size, nr_pages);
 
-	entry->length = dlen;
+	/*
+	 * Compress the @nr_pages in @folio starting at index @folio_start
+	 * in batches of @nr_batch_pages.
+	 */
+	for (batch_start = 0; batch_start < nr_pages;
+	     batch_start += nr_batch_pages) {
+		struct acomp_req *req = comp_ctx->areq.req;
+		unsigned int slen;
 
-unlock:
-	if (mapped)
-		kunmap_local(dst);
-	if (comp_ret == -ENOSPC || alloc_ret == -ENOSPC)
-		zswap_reject_compress_poor++;
-	else if (comp_ret)
-		zswap_reject_compress_fail++;
-	else if (alloc_ret)
-		zswap_reject_alloc_fail++;
+		/*
+		 * Clamp the last iteration's batch size if the compressor's
+		 * batch_size does not evenly divide @nr_pages.
+		 */
+		nr_batch_pages = min_t(u8, nr_batch_pages, nr_pages - batch_start);
+		slen = nr_batch_pages * PAGE_SIZE;
 
-	mutex_unlock(&comp_ctx->areq.mutex);
-	return comp_ret == 0 && alloc_ret == 0;
+		/*
+		 * Send @nr_batch_pages to crypto_acomp for compression:
+		 *
+		 * These pages are in @folio's range of indices in the interval:
+		 *     [@folio_start + @batch_start,
+		 *      @folio_start + @batch_start + @nr_batch_pages).
+		 */
+		acomp_request_set_src_folio(req, folio,
+					    (folio_start + batch_start) * PAGE_SIZE,
+					    slen);
+
+		/*
+		 * The per-CPU @comp_ctx->sgl scatterlists are statically
+		 * mapped to the per-CPU dst @buffers at pool creation time.
+		 * There are ZSWAP_MAX_BATCH_SIZE per-CPU SG lists and dst
+		 * buffers allocated for all compressors.
+		 */
+		dst_sg = &comp_ctx->sgl[batch_start];
+		acomp_request_set_dst_sg(req, dst_sg, slen);
+
+		err = crypto_wait_req(crypto_acomp_compress(req),
+				      &comp_ctx->areq.wait);
+
+		dlen_err = false;
+		/*
+		 * For each output SG list in @comp_ctx->sgl, the @sg->length
+		 * should be set to either the page's compressed length
+		 * (success), or its negative value compression error.
+		 */
+		for (i = 0; i < nr_batch_pages; ++i) {
+			struct scatterlist *sg = &dst_sg[i];
+			int dlen = (int)sg->length;
+
+			if (dlen > 0 && dlen < (int)PAGE_SIZE)
+				continue;
+
+			if (dlen == (int)PAGE_SIZE)
+				dlen = -ENOSPC;
+			else if (WARN_ON_ONCE(!dlen || dlen > (int)PAGE_SIZE))
+				dlen = -EINVAL;
+
+			/*
+			 * If a page cannot be compressed into a size smaller
+			 * than PAGE_SIZE, save the content as is without a
+			 * compression, to keep the LRU order of writebacks.
+			 * If writeback is disabled, reject the page since it
+			 * only adds metadata overhead. swap_writeout() will put
+			 * the page back to the active LRU list in the case.
+			 */
+			if (!(*wb_enabled)) {
+				*wb_enabled = folio_memcg_zswap_writeback_enabled(folio);
+				if (!(*wb_enabled)) {
+					/*
+					 * Only write the translated error (dlen)
+					 * into sg->length when err == 0 (e.g., a
+					 * page compressed to PAGE_SIZE). If
+					 * crypto_acomp_compress() failed early
+					 * with a non-zero err without updating
+					 * sg->length (leaving it at PAGE_SIZE),
+					 * preserve it so fail accounting uses
+					 * the actual err instead of -ENOSPC.
+					 */
+					if (!err)
+						sg->length = dlen;
+					goto compress_error;
+				}
+			}
+
+			dlen_err = true;
+			sg->length = PAGE_SIZE;
+		}
+
+		if (unlikely(err && !dlen_err))
+			goto compress_error;
+	}
+
+	/*
+	 * Undo local @comp_ctx->sgl[] sg END marker modifications, if any.
+	 * Restore the default sg END markers on this per-CPU @comp_ctx->sgl[] to
+	 * be as set up in zswap_cpu_comp_prepare().
+	 */
+	if (unlikely(mod_sg_end))
+		sg_unmark_end(mod_sg_end);
+
+	return true;
+
+compress_error:
+	if (unlikely(mod_sg_end))
+		sg_unmark_end(mod_sg_end);
+
+	zswap_compress_fail_account(dst_sg, nr_batch_pages, err);
+	return false;
+}
+
+/*
+ * zswap_update_entries() is called only when all pages in a store batch have
+ * been successfully compressed (subsumes the writeback_enabled fallback in case
+ * of compress errors). The only error that can occur in this phase is zs_store()
+ * allocation failure, upon which an error status is returned to
+ * zswap_store_pages().
+ */
+static inline bool zswap_update_entries(struct folio *folio,
+					unsigned long folio_start,
+					struct zswap_entry *entries[],
+					u8 nr_pages,
+					struct zswap_comp_ctx *comp_ctx,
+					struct zs_pool *zs_pool)
+{
+	const gfp_t gfp = GFP_NOWAIT | __GFP_NORETRY | __GFP_HIGHMEM | __GFP_MOVABLE;
+	struct scatterlist *sgl = comp_ctx->sgl;
+	u8 **buffers = comp_ctx->buffers;
+	int nid = folio_nid(folio);
+	u8 batch_iter;
+
+	/* Caller should ensure that each dst sg->length is > 0. */
+	for (batch_iter = 0; batch_iter < nr_pages; ++batch_iter) {
+		struct zswap_entry *entry = entries[batch_iter];
+		unsigned int dlen = sgl[batch_iter].length;
+		int err;
+
+		prefetchw(entry);
+
+		if (dlen == PAGE_SIZE) {
+			u8 *buf = kmap_local_folio(folio,
+					(folio_start + batch_iter) * PAGE_SIZE);
+			err = zs_store(zs_pool, &entry->handle, buf, dlen, gfp, nid);
+			kunmap_local(buf);
+		} else {
+			err = zs_store(zs_pool, &entry->handle, buffers[batch_iter],
+				       dlen, gfp, nid);
+		}
+
+		if (unlikely(err)) {
+			if (err == -ENOSPC)
+				zswap_reject_compress_poor++;
+			else
+				zswap_reject_alloc_fail++;
+
+			return false;
+		}
+
+		entry->length = dlen;
+	}
+
+	return true;
 }
 
 static bool __zswap_decompress(struct zswap_entry *entry,
@@ -1611,8 +1845,7 @@ static inline void zswap_init_entries(struct folio *folio,
  * xarray. Remaining batch cleanup occurs in zswap_store_pages(), and folio
  * cleanup in zswap_store().
  */
-static bool zswap_tree_stores(struct folio *folio,
-			      struct zswap_entry *entries[],
+static bool zswap_tree_stores(struct zswap_entry *entries[],
 			      u8 nr_pages,
 			      struct zswap_pool *pool,
 			      struct obj_cgroup *objcg)
@@ -1714,13 +1947,15 @@ tree_store_failed:
 static bool zswap_store_pages(struct folio *folio,
 			      unsigned long start,
 			      unsigned long end,
+			      bool *wb_enabled,
 			      int nid,
 			      struct zswap_pool *pool,
 			      struct obj_cgroup *objcg)
 {
 	struct zswap_entry *entries[ZSWAP_MAX_BATCH_SIZE];
-	bool ret;
+	struct zswap_comp_ctx *comp_ctx;
 	u8 i, nr_pages;
+	bool ret;
 
 	VM_WARN_ON_ONCE(start >= end || (end - start) > ZSWAP_MAX_BATCH_SIZE);
 
@@ -1732,12 +1967,25 @@ static bool zswap_store_pages(struct folio *folio,
 
 	zswap_init_entries(folio, start, entries, nr_pages, nid, pool, objcg);
 
-	for (i = 0; i < nr_pages; ++i) {
-		if (!zswap_compress(folio, start + i, entries[i], pool))
-			goto store_pages_failed;
-	}
+	/*
+	 * Locking the comp_ctx mutex once per store batch results in better
+	 * performance as compared to locking per compress batch.
+	 */
+	comp_ctx = &raw_cpu_ptr(pool->acomp_ctx)->comp;
+	mutex_lock(&comp_ctx->areq.mutex);
 
-	ret = zswap_tree_stores(folio, entries, nr_pages, pool, objcg);
+	ret = zswap_compress(folio, start, nr_pages, wb_enabled, comp_ctx);
+
+	if (likely(ret))
+		ret = zswap_update_entries(folio, start, entries, nr_pages,
+					   comp_ctx, pool->zs_pool);
+
+	mutex_unlock(&comp_ctx->areq.mutex);
+
+	if (unlikely(!ret))
+		goto store_pages_failed;
+
+	ret = zswap_tree_stores(entries, nr_pages, pool, objcg);
 	if (unlikely(!ret))
 		goto store_pages_failed;
 
@@ -1756,13 +2004,13 @@ store_pages_failed:
 bool zswap_store(struct folio *folio)
 {
 	unsigned long nr_pages = folio_nr_pages(folio);
+	bool ret = false, wb_enabled = false;
 	swp_entry_t swp = folio->swap;
 	struct obj_cgroup *objcg = NULL;
 	struct mem_cgroup *memcg = NULL;
 	int nid = folio_nid(folio);
 	unsigned long start, end;
 	struct zswap_pool *pool;
-	bool ret = false;
 
 	VM_WARN_ON_ONCE(!folio_test_locked(folio));
 	VM_WARN_ON_ONCE(!folio_test_swapcache(folio));
@@ -1804,7 +2052,7 @@ bool zswap_store(struct folio *folio)
 	for (start = 0; start < nr_pages; start += ZSWAP_MAX_BATCH_SIZE) {
 		end = min(start + ZSWAP_MAX_BATCH_SIZE, nr_pages);
 
-		ret = zswap_store_pages(folio, start, end, nid, pool, objcg);
+		ret = zswap_store_pages(folio, start, end, &wb_enabled, nid, pool, objcg);
 
 		if (unlikely(!ret))
 			goto put_pool;
