@@ -67,6 +67,7 @@ struct acomp_req_chain {
 		struct folio *dfolio;
 	};
 	u32 flags;
+	u32 unit_size;
 };
 
 /**
@@ -199,7 +200,7 @@ static inline void acomp_request_set_tfm(struct acomp_req *req,
 	crypto_request_set_tfm(&req->base, crypto_acomp_tfm(tfm));
 }
 
-static inline bool acomp_is_async(struct crypto_acomp *tfm)
+static __always_inline bool acomp_is_async(struct crypto_acomp *tfm)
 {
 	return crypto_comp_alg_common(tfm)->base.cra_flags &
 	       CRYPTO_ALG_ASYNC;
@@ -294,7 +295,7 @@ static inline void *acomp_request_extra(struct acomp_req *req)
 	return (void *)((char *)req + len);
 }
 
-static inline bool acomp_req_on_stack(struct acomp_req *req)
+static __always_inline bool acomp_req_on_stack(struct acomp_req *req)
 {
 	return crypto_req_on_stack(&req->base);
 }
@@ -574,6 +575,19 @@ static inline void acomp_request_set_dst_folio(struct acomp_req *req,
  * crypto_acomp_compress() -- Invoke asynchronous compress operation
  *
  * Function invokes the asynchronous compress operation
+ *
+ * Important notes about @req->unit_size and @req->dst contract:
+ *
+ * 1) When @req->unit_size != 0, every destination SG entry covering
+ *    @req->slen must back a buffer of at least @req->unit_size bytes.
+ *
+ * 2) crypto_acomp_compress() owns the sg->length for each SG list "sg" in
+ *    @req->dst:
+ *    - Initializing sg->length to @req->unit_size on entry, and
+ *    - Writing per-unit output lengths or negative errnos to sg->length on
+ *      completion of compression.
+ *    - If crypto_acomp_compress() errors out before calling compression, it
+ *      can leave the sg->length-s unchanged and return a negative errno.
  *
  * @req:	asynchronous compress request
  *
