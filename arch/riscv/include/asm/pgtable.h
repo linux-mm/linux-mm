@@ -545,6 +545,11 @@ static inline int pmd_protnone(pmd_t pmd)
 {
 	return pte_protnone(pmd_pte(pmd));
 }
+
+static inline int pud_protnone(pud_t pud)
+{
+	return pte_protnone(pud_pte(pud));
+}
 #endif /* CONFIG_ARCH_HAS_PTE_PROTNONE */
 
 /* Modify page protection bits */
@@ -906,6 +911,11 @@ static inline pud_t pud_mkspecial(pud_t pud)
 static inline bool pmd_uffd(pmd_t pmd)
 {
 	return pte_uffd(pmd_pte(pmd));
+}
+
+static inline bool pud_uffd(pud_t pud)
+{
+	return pte_uffd(pud_pte(pud));
 }
 
 static inline pmd_t pmd_mkuffd(pmd_t pmd)
