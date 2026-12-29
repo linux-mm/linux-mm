@@ -1702,7 +1702,7 @@ static const char * const quotatypes[] = INITQFNAMES;
 #define QTYPE2NAME(t) (quotatypes[t])
 
 static int ext4_write_dquot(struct dquot *dquot);
-static int ext4_acquire_dquot(struct dquot *dquot);
+static int ext4_acquire_dquot(struct dquot *dquot, bool readonly);
 static int ext4_release_dquot(struct dquot *dquot);
 static int ext4_mark_dquot_dirty(struct dquot *dquot);
 static int ext4_write_info(struct super_block *sb, int type);
@@ -7061,7 +7061,12 @@ static int ext4_statfs_project(struct super_block *sb,
 	u64 curblock;
 
 	qid = make_kqid_projid(projid);
-	dquot = dqget(sb, qid);
+	/*
+	 * statfs() can run with s_umount held for reading (ustat(2)) and on a
+	 * frozen filesystem, so it must not instantiate (and thus write to) the
+	 * quota file.  Use a read-only dquot lookup instead.
+	 */
+	dquot = dqget_readonly(sb, qid);
 	if (IS_ERR(dquot))
 		return PTR_ERR(dquot);
 	spin_lock(&dquot->dq_dqb_lock);
@@ -7171,16 +7176,36 @@ static int ext4_write_dquot(struct dquot *dquot)
 	return ret;
 }
 
-static int ext4_acquire_dquot(struct dquot *dquot)
+static int ext4_acquire_dquot(struct dquot *dquot, bool readonly)
 {
 	int ret, err;
 	handle_t *handle;
+	bool freeze_protected = false;
+
+	if (readonly)
+		return dquot_acquire(dquot, true);
+
+	/*
+	 * A writable open reaches dquot_initialize() and thus dquot
+	 * acquisition without any freeze protection.  Take it here so that
+	 * opening a file does not start a transaction on an already frozen
+	 * filesystem (which warns and then blocks in jbd2).  Running
+	 * transactions are already protected from freezing and taking
+	 * sb_start_intwrite() inside one can deadlock.
+	 */
+	if (!ext4_journal_current_handle()) {
+		sb_start_intwrite(dquot->dq_sb);
+		freeze_protected = true;
+	}
 
 	handle = ext4_journal_start(dquot_to_inode(dquot), EXT4_HT_QUOTA,
 				    EXT4_QUOTA_INIT_BLOCKS(dquot->dq_sb));
-	if (IS_ERR(handle))
+	if (IS_ERR(handle)) {
+		if (freeze_protected)
+			sb_end_intwrite(dquot->dq_sb);
 		return PTR_ERR(handle);
-	ret = dquot_acquire(dquot);
+	}
+	ret = dquot_acquire(dquot, false);
 	if (ret < 0)
 		ext4_error_err(dquot->dq_sb, -ret,
 			      "Failed to acquire dquot type %d",
@@ -7188,6 +7213,10 @@ static int ext4_acquire_dquot(struct dquot *dquot)
 	err = ext4_journal_stop(handle);
 	if (!ret)
 		ret = err;
+
+	if (freeze_protected)
+		sb_end_intwrite(dquot->dq_sb);
+
 	return ret;
 }
 
