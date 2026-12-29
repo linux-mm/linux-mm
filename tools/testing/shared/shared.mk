@@ -21,7 +21,8 @@ SHARED_DEPS = Makefile ../shared/shared.mk ../shared/*.h generated/map-shift.h \
 	../../../lib/radix-tree.h \
 	../../../include/linux/idr.h \
 	../../../lib/maple_tree.c \
-	../../../lib/test_maple_tree.c
+	../../../lib/test_maple_tree.c \
+	../shared/maple-shim.c
 
 ifndef SHIFT
 	SHIFT=3
@@ -34,7 +35,12 @@ LONG_BIT := 32
 endif
 
 ifndef LONG_BIT
-LONG_BIT := $(shell getconf LONG_BIT)
+LONG_BIT := $(shell $(CC) $(CFLAGS) -dM -E - </dev/null | \
+		awk '/__SIZEOF_LONG__/ { print $$3 * 8 }')
+endif
+
+ifeq ($(filter 32 64,$(LONG_BIT)),)
+$(error cannot determine the word size; set LONG_BIT=32 or LONG_BIT=64)
 endif
 
 %.o: ../shared/%.c
@@ -53,8 +59,8 @@ idr.c: ../../../lib/idr.c
 xarray-shared.o: ../shared/xarray-shared.c ../../../lib/xarray.c \
 	../../../lib/test_xarray.c
 
-maple-shared.o: ../shared/maple-shared.c ../../../lib/maple_tree.c \
-	../../../lib/test_maple_tree.c
+maple-shim.o: CFLAGS += -include generated/bit-length.h
+maple-shim.o: $(SHARED_DEPS)
 
 generated/autoconf.h:
 	@mkdir -p generated

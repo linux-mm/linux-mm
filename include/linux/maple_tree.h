@@ -75,6 +75,7 @@
 struct maple_metadata {
 	unsigned char end;	/* end of data */
 	unsigned char gap;	/* offset of largest gap */
+	unsigned char pad[sizeof(void *) - 2];
 };
 
 /*
@@ -302,7 +303,7 @@ struct maple_tree {
 	ASSERT_STATIC_STORAGE(name)
 
 #define mtree_lock(mt)		spin_lock((&(mt)->ma_lock))
-#define mtree_lock_nested(mas, subclass) \
+#define mtree_lock_nested(mt, subclass) \
 		spin_lock_nested((&(mt)->ma_lock), subclass)
 #define mtree_unlock(mt)	spin_unlock((&(mt)->ma_lock))
 
@@ -563,6 +564,7 @@ struct ma_wr_state {
 
 void *mas_walk(struct ma_state *mas);
 void *mas_store(struct ma_state *mas, void *entry);
+void mas_replace_entry(struct ma_state *mas, void *entry);
 void *mas_erase(struct ma_state *mas);
 int mas_store_gfp(struct ma_state *mas, void *entry, gfp_t gfp);
 void mas_store_prealloc(struct ma_state *mas, void *entry);
@@ -575,7 +577,7 @@ int mas_alloc_cyclic(struct ma_state *mas, unsigned long *startp,
 		void *entry, unsigned long range_lo, unsigned long range_hi,
 		unsigned long *next, gfp_t gfp);
 
-bool mas_nomem(struct ma_state *mas, gfp_t gfp);
+bool __mas_nomem(struct ma_state *mas, gfp_t gfp);
 bool mas_nomem_nofail(struct ma_state *mas, unsigned long index,
 		      unsigned long last);
 void mas_pause(struct ma_state *mas);
@@ -615,6 +617,22 @@ static inline bool mas_is_active(struct ma_state *mas)
 static inline bool mas_is_err(struct ma_state *mas)
 {
 	return mas->status == ma_error;
+}
+
+/**
+ * mas_nomem() - Check if there was an error allocating and do the allocation
+ * if necessary.
+ * @mas: The maple state
+ * @gfp: The GFP_FLAGS to use for allocations
+ *
+ * Return: False on no memory.  True otherwise (partial success as well)
+ */
+static inline bool mas_nomem(struct ma_state *mas, gfp_t gfp)
+{
+	if (likely(!mas_is_err(mas)))
+		return false;
+
+	return __mas_nomem(mas, gfp);
 }
 
 /**
