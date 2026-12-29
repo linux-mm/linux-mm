@@ -1118,8 +1118,13 @@ static enum folio_references folio_check_references(struct folio *folio,
 	int referenced_ptes, referenced_folio;
 	vma_flags_t vma_flags;
 
-	referenced_ptes = folio_referenced(folio, 1, sc->target_mem_cgroup,
-					   &vma_flags);
+	/*
+	 * Don't wait for a contended rmap lock, to keep the latency down. But
+	 * a CPU that splits a huge page may hold the lock of most of the memory
+	 * there is to reclaim. When about to give up, wait for it.
+	 */
+	referenced_ptes = folio_referenced(folio, 1, sc->priority > 2,
+					   sc->target_mem_cgroup, &vma_flags);
 
 	/*
 	 * The supposedly reclaimable folio was found to be in a VM_LOCKED vma.
@@ -2587,7 +2592,7 @@ static void shrink_active_list(unsigned long nr_to_scan,
 		}
 
 		/* Referenced or rmap lock contention: rotate */
-		if (folio_referenced(folio, 0, sc->target_mem_cgroup,
+		if (folio_referenced(folio, 0, true, sc->target_mem_cgroup,
 				     &vma_flags) != 0) {
 			/*
 			 * Identify referenced, file-backed active folios and
@@ -5247,6 +5252,18 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 			else if (isolate_folio(lruvec, folio)) {
 				list_add(&folio->lru, list);
 				isolated += delta;
+			} else if (gen != max_gen) {
+				/*
+				 * Raced with another CPU, which needs the
+				 * lru_lock to take this folio off the list.
+				 * Until it gets the lock, don't let the folio
+				 * pin this generation and hide all the younger
+				 * ones from reclaim.
+				 */
+				int new_gen = folio_inc_gen(lruvec, folio, gen);
+
+				list_move(&folio->lru, &lrugen->folios[new_gen][type][zone_idx]);
+				skipped += delta;
 			} else {
 				list_move(&folio->lru, &moved);
 				skipped_zone += delta;
@@ -5774,6 +5791,8 @@ static void shrink_many(struct pglist_data *pgdat, struct scan_control *sc)
 	int gen;
 	int bin;
 	int first_bin;
+	bool found = false;
+	bool waited = false;
 	struct lruvec *lruvec;
 	struct lru_gen_folio *lrugen;
 	struct mem_cgroup *memcg;
@@ -5811,6 +5830,8 @@ restart:
 			continue;
 		}
 
+		found = true;
+
 		rcu_read_unlock();
 
 		op = shrink_one(lruvec, sc);
@@ -5847,6 +5868,19 @@ restart:
 	bin = get_memcg_bin(bin + 1);
 	if (bin != first_bin)
 		goto restart;
+
+	/*
+	 * No memcg at all? Then lru_gen_rotate_memcg() may be in the middle of
+	 * moving one. Wait for it and look again, instead of reporting that
+	 * there is nothing to reclaim.
+	 */
+	if (!found && !waited) {
+		waited = true;
+		spin_lock_irq(&pgdat->memcg_lru.lock);
+		gen = get_memcg_gen(pgdat->memcg_lru.seq);
+		spin_unlock_irq(&pgdat->memcg_lru.lock);
+		goto restart;
+	}
 }
 
 static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
