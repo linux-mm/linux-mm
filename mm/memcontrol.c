@@ -2157,6 +2157,12 @@ struct obj_stock_pcp {
 	uint8_t drain_idx;
 };
 
+#if PAGE_SHIFT > 16
+#define OBJ_STOCK_MAX_BYTES UINT_MAX
+#else
+#define OBJ_STOCK_MAX_BYTES U16_MAX
+#endif
+
 static DEFINE_PER_CPU_ALIGNED(struct obj_stock_pcp, obj_stock) = {
 	.lock = INIT_LOCAL_TRYLOCK(lock),
 	.index = -1,
@@ -3694,7 +3700,12 @@ int obj_cgroup_charge(struct obj_cgroup *objcg, gfp_t gfp, size_t size)
 	size_t remainder;
 	int ret;
 
-	if (likely(consume_obj_stock(objcg, size)))
+	/*
+	 * Skip obj_stock lookup if @size exceeds what stock->nr_bytes[] can
+	 * hold; this avoids a guaranteed miss and prevents size_t truncation.
+	 */
+	if (likely(size <= OBJ_STOCK_MAX_BYTES &&
+		   consume_obj_stock(objcg, size)))
 		return 0;
 
 	/*
@@ -6372,14 +6383,18 @@ bool obj_cgroup_may_zswap(struct obj_cgroup *objcg)
 }
 
 /**
- * obj_cgroup_charge_zswap - charge compression backend memory
+ * obj_cgroup_charge_zswap_many - bulk charge compression backend memory
  * @objcg: the object cgroup
- * @size: size of compressed object
+ * @size: total compressed length of a batch of compressed objects
+ * @nr_pages: number of pages stored in zswap
+ * @nr_incomp_pages: number of incompressible pages stored in zswap
  *
  * This forces the charge after obj_cgroup_may_zswap() allowed
  * compression and storage in zswap for this cgroup to go ahead.
  */
-void obj_cgroup_charge_zswap(struct obj_cgroup *objcg, size_t size)
+void obj_cgroup_charge_zswap_many(struct obj_cgroup *objcg, size_t size,
+				  unsigned int nr_pages,
+				  unsigned int nr_incomp_pages)
 {
 	struct mem_cgroup *memcg;
 
@@ -6398,9 +6413,9 @@ void obj_cgroup_charge_zswap(struct obj_cgroup *objcg, size_t size)
 	rcu_read_lock();
 	memcg = obj_cgroup_memcg(objcg);
 	mod_memcg_state(memcg, MEMCG_ZSWAP_B, size);
-	mod_memcg_state(memcg, MEMCG_ZSWAPPED, 1);
-	if (size == PAGE_SIZE)
-		mod_memcg_state(memcg, MEMCG_ZSWAP_INCOMP, 1);
+	mod_memcg_state(memcg, MEMCG_ZSWAPPED, nr_pages);
+	if (nr_incomp_pages)
+		mod_memcg_state(memcg, MEMCG_ZSWAP_INCOMP, nr_incomp_pages);
 	rcu_read_unlock();
 }
 
