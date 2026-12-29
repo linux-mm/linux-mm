@@ -1987,8 +1987,9 @@ try_split:
 			if (shmem_falloc &&
 			    !shmem_falloc->waitq &&
 			    index >= shmem_falloc->start &&
-			    index < shmem_falloc->next)
-				shmem_falloc->nr_unswapped += nr_pages;
+			    index < READ_ONCE(shmem_falloc->next))
+				WRITE_ONCE(shmem_falloc->nr_unswapped,
+					   shmem_falloc->nr_unswapped + nr_pages);
 			else
 				shmem_falloc = NULL;
 			spin_unlock(&inode->i_lock);
@@ -4159,7 +4160,8 @@ static long shmem_fallocate(struct file *file, int mode, loff_t offset,
 		 */
 		if (fatal_signal_pending(current))
 			error = -EINTR;
-		else if (shmem_falloc.nr_unswapped > shmem_falloc.nr_falloced)
+		else if (READ_ONCE(shmem_falloc.nr_unswapped) >
+			 shmem_falloc.nr_falloced)
 			error = -ENOMEM;
 		else
 			error = shmem_get_folio(inode, index, offset + len,
@@ -4191,7 +4193,7 @@ static long shmem_fallocate(struct file *file, int mode, loff_t offset,
 		 */
 		if (!folio_test_uptodate(folio))
 			shmem_falloc.nr_falloced += index - shmem_falloc.next;
-		shmem_falloc.next = index;
+		WRITE_ONCE(shmem_falloc.next, index);
 
 		/*
 		 * If !uptodate, leave it that way so that freeable folios
