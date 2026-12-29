@@ -60,7 +60,9 @@ struct liveupdate_file_op_args {
  *                compatible with the given file.
  * @preserve:     Required. Performs state-saving for the file.
  * @unpreserve:   Required. Cleans up any resources allocated by @preserve.
- * @freeze:       Optional. Final actions just before kernel transition.
+ * @freeze:       Optional. Prepare the file for kexec. Userspace may access
+ *                the file concurrently with or after @freeze, so handlers
+ *                must not assume it is quiescent.
  * @unfreeze:     Optional. Undo freeze operations.
  * @retrieve:     Required. Restores the file in the new kernel.
  * @can_finish:   Optional. Check if this FD can finish, i.e. all restoration
@@ -196,6 +198,7 @@ struct luo_flb_private_state {
  *               (preserve/unpreserve) lifecycle.
  * @incoming:    The runtime state for the post-reboot (retrieve/finish)
  *               lifecycle.
+ * @outgoing_ser: Cached KHO slot protected by the outgoing session header rwsem.
  * @users:       With how many File-Handlers this FLB is registered.
  * @initialized: true when private fields have been initialized.
  */
@@ -203,6 +206,7 @@ struct luo_flb_private {
 	struct list_head list;
 	struct luo_flb_private_state outgoing;
 	struct luo_flb_private_state incoming;
+	struct luo_flb_ser *outgoing_ser;
 	int users;
 	bool initialized;
 };
