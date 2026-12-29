@@ -68,6 +68,7 @@
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <linux/alloc_tag.h>
 #include <linux/bitmap.h>
 #include <linux/cpumask.h>
 #include <linux/memblock.h>
@@ -1301,6 +1302,103 @@ static void pcpu_init_md_blocks(struct pcpu_chunk *chunk)
 		pcpu_init_md_block(md_block, PCPU_BITMAP_BLOCK_BITS);
 }
 
+#ifdef NEED_PCPUOBJ_EXT
+#define PCPUOBJ_EXT_CGROUP	BIT(0)
+#define PCPUOBJ_EXT_TAG		BIT(1)
+
+#ifdef NEED_PCPUOBJ_EXT_FLAGS
+static inline u8 pcpu_obj_ext_flags(struct pcpu_chunk *chunk)
+{
+	return chunk->obj_exts_flags;
+}
+
+static inline void pcpu_obj_ext_set_flags(struct pcpu_chunk *chunk, u8 flags)
+{
+	chunk->obj_exts_flags = flags;
+}
+#else /* NEED_PCPUOBJ_EXT_FLAGS */
+static inline u8 pcpu_obj_ext_flags(struct pcpu_chunk *chunk)
+{
+	return IS_ENABLED(CONFIG_MEMCG) ? PCPUOBJ_EXT_CGROUP : PCPUOBJ_EXT_TAG;
+}
+
+static inline void pcpu_obj_ext_set_flags(struct pcpu_chunk *chunk, u8 flags)
+{
+}
+#endif /* NEED_PCPUOBJ_EXT_FLAGS */
+
+static inline bool pcpu_obj_ext_has_cgroup(struct pcpu_chunk *chunk)
+{
+	return pcpu_obj_ext_flags(chunk) & PCPUOBJ_EXT_CGROUP;
+}
+
+static inline bool pcpu_obj_ext_has_tag(struct pcpu_chunk *chunk)
+{
+	return pcpu_obj_ext_flags(chunk) & PCPUOBJ_EXT_TAG;
+}
+
+static inline size_t pcpu_obj_ext_stride(u8 flags)
+{
+	return !!(flags & PCPUOBJ_EXT_CGROUP) + !!(flags & PCPUOBJ_EXT_TAG);
+}
+
+static inline struct pcpuobj_ext *pcpu_obj_ext(struct pcpu_chunk *chunk,
+					       int off)
+{
+	size_t stride = pcpu_obj_ext_stride(pcpu_obj_ext_flags(chunk));
+	size_t idx = off >> PCPU_MIN_ALLOC_SHIFT;
+
+	return &chunk->obj_exts[idx * stride];
+}
+
+static inline void init_pcpuobj_ext(struct pcpu_chunk *chunk)
+{
+	chunk->obj_exts = NULL;
+	pcpu_obj_ext_set_flags(chunk, 0);
+}
+
+/* Returns false only on allocation failure. */
+static inline bool alloc_pcpuobj_ext(struct pcpu_chunk *chunk, gfp_t gfp)
+{
+	u8 flags = 0;
+
+	if (!mem_cgroup_kmem_disabled())
+		flags |= PCPUOBJ_EXT_CGROUP;
+	if (!mem_alloc_profiling_permanently_disabled())
+		flags |= PCPUOBJ_EXT_TAG;
+	if (!flags)
+		return true;
+
+	chunk->obj_exts =
+		pcpu_mem_zalloc(pcpu_chunk_map_bits(chunk) *
+				pcpu_obj_ext_stride(flags) *
+				sizeof(struct pcpuobj_ext), gfp);
+	if (!chunk->obj_exts)
+		return false;
+
+	pcpu_obj_ext_set_flags(chunk, flags);
+
+	return true;
+}
+
+static inline void free_pcpuobj_ext(struct pcpu_chunk *chunk)
+{
+	pcpu_mem_free(chunk->obj_exts);
+}
+
+#else /* NEED_PCPUOBJ_EXT */
+
+static inline void init_pcpuobj_ext(struct pcpu_chunk *chunk) {}
+
+static inline bool alloc_pcpuobj_ext(struct pcpu_chunk *chunk, gfp_t gfp)
+{
+	return true;
+}
+
+static inline void free_pcpuobj_ext(struct pcpu_chunk *chunk) {}
+
+#endif /* NEED_PCPUOBJ_EXT */
+
 /**
  * pcpu_alloc_first_chunk - creates chunks that serve the first chunk
  * @tmp_addr: the start of the region served
@@ -1351,10 +1449,8 @@ static struct pcpu_chunk * __init pcpu_alloc_first_chunk(unsigned long tmp_addr,
 
 	alloc_size = pcpu_chunk_nr_blocks(chunk) * sizeof(chunk->md_blocks[0]);
 	chunk->md_blocks = memblock_alloc_or_panic(alloc_size, SMP_CACHE_BYTES);
-#ifdef NEED_PCPUOBJ_EXT
 	/* first chunk is free to use */
-	chunk->obj_exts = NULL;
-#endif
+	init_pcpuobj_ext(chunk);
 	pcpu_init_md_blocks(chunk);
 
 	/* manage populated page bitmap */
@@ -1422,15 +1518,8 @@ static struct pcpu_chunk *pcpu_alloc_chunk(gfp_t gfp)
 	if (!chunk->md_blocks)
 		goto md_blocks_fail;
 
-#ifdef NEED_PCPUOBJ_EXT
-	if (need_pcpuobj_ext()) {
-		chunk->obj_exts =
-			pcpu_mem_zalloc(pcpu_chunk_map_bits(chunk) *
-					sizeof(struct pcpuobj_ext), gfp);
-		if (!chunk->obj_exts)
-			goto objcg_fail;
-	}
-#endif
+	if (!alloc_pcpuobj_ext(chunk, gfp))
+		goto objcg_fail;
 
 	pcpu_init_md_blocks(chunk);
 
@@ -1439,10 +1528,8 @@ static struct pcpu_chunk *pcpu_alloc_chunk(gfp_t gfp)
 
 	return chunk;
 
-#ifdef NEED_PCPUOBJ_EXT
 objcg_fail:
 	pcpu_mem_free(chunk->md_blocks);
-#endif
 md_blocks_fail:
 	pcpu_mem_free(chunk->bound_map);
 bound_map_fail:
@@ -1457,9 +1544,7 @@ static void pcpu_free_chunk(struct pcpu_chunk *chunk)
 {
 	if (!chunk)
 		return;
-#ifdef NEED_PCPUOBJ_EXT
-	pcpu_mem_free(chunk->obj_exts);
-#endif
+	free_pcpuobj_ext(chunk);
 	pcpu_mem_free(chunk->md_blocks);
 	pcpu_mem_free(chunk->bound_map);
 	pcpu_mem_free(chunk->alloc_map);
@@ -1579,6 +1664,13 @@ static struct pcpu_chunk *pcpu_chunk_addr_search(void *addr)
 }
 
 #ifdef CONFIG_MEMCG
+static inline struct obj_cgroup **pcpu_obj_ext_cgroup(struct pcpu_chunk *chunk,
+						      int off)
+{
+	/* If cgroup is present, it comes first. */
+	return &pcpu_obj_ext(chunk, off)->cgroup;
+}
+
 static bool pcpu_memcg_pre_alloc_hook(size_t full_size, gfp_t gfp,
 				      struct obj_cgroup **objcgp)
 {
@@ -1605,9 +1697,10 @@ static void pcpu_memcg_post_alloc_hook(struct obj_cgroup *objcg,
 	if (!objcg)
 		return;
 
-	if (likely(chunk && chunk->obj_exts)) {
+	if (likely(chunk && chunk->obj_exts &&
+		   pcpu_obj_ext_has_cgroup(chunk))) {
 		obj_cgroup_get(objcg);
-		chunk->obj_exts[off >> PCPU_MIN_ALLOC_SHIFT].cgroup = objcg;
+		*pcpu_obj_ext_cgroup(chunk, off) = objcg;
 
 		rcu_read_lock();
 		mod_memcg_state(obj_cgroup_memcg(objcg), MEMCG_PERCPU_B,
@@ -1621,15 +1714,16 @@ static void pcpu_memcg_post_alloc_hook(struct obj_cgroup *objcg,
 static void pcpu_memcg_free_hook(struct pcpu_chunk *chunk, int off,
 				 size_t full_size)
 {
-	struct obj_cgroup *objcg;
+	struct obj_cgroup **objcgp, *objcg;
 
-	if (unlikely(!chunk->obj_exts))
+	if (unlikely(!chunk->obj_exts || !pcpu_obj_ext_has_cgroup(chunk)))
 		return;
 
-	objcg = chunk->obj_exts[off >> PCPU_MIN_ALLOC_SHIFT].cgroup;
+	objcgp = pcpu_obj_ext_cgroup(chunk, off);
+	objcg = *objcgp;
 	if (!objcg)
 		return;
-	chunk->obj_exts[off >> PCPU_MIN_ALLOC_SHIFT].cgroup = NULL;
+	*objcgp = NULL;
 
 	obj_cgroup_uncharge(objcg, full_size);
 
@@ -1660,11 +1754,23 @@ static void pcpu_memcg_free_hook(struct pcpu_chunk *chunk, int off,
 #endif /* CONFIG_MEMCG */
 
 #ifdef CONFIG_MEM_ALLOC_PROFILING
+static inline union codetag_ref *pcpu_obj_ext_tag(struct pcpu_chunk *chunk,
+						  int off)
+{
+	struct pcpuobj_ext *ext = pcpu_obj_ext(chunk, off);
+
+	if (pcpu_obj_ext_has_cgroup(chunk))
+		ext++;
+
+	return &ext->tag;
+}
+
 static void pcpu_alloc_tag_alloc_hook(struct pcpu_chunk *chunk, int off,
 				      size_t full_size)
 {
-	if (mem_alloc_profiling_enabled() && likely(chunk->obj_exts)) {
-		union codetag_ref *ref = &chunk->obj_exts[off >> PCPU_MIN_ALLOC_SHIFT].tag;
+	if (mem_alloc_profiling_enabled() &&
+	    likely(chunk->obj_exts && pcpu_obj_ext_has_tag(chunk))) {
+		union codetag_ref *ref = pcpu_obj_ext_tag(chunk, off);
 
 		alloc_tag_add(ref, current->alloc_tag, full_size, ref);
 	}
@@ -1673,8 +1779,9 @@ static void pcpu_alloc_tag_alloc_hook(struct pcpu_chunk *chunk, int off,
 static void pcpu_alloc_tag_free_hook(struct pcpu_chunk *chunk, int off,
 				     size_t full_size)
 {
-	if (mem_alloc_profiling_enabled() && likely(chunk->obj_exts)) {
-		union codetag_ref *ref = &chunk->obj_exts[off >> PCPU_MIN_ALLOC_SHIFT].tag;
+	if (mem_alloc_profiling_enabled() &&
+	    likely(chunk->obj_exts && pcpu_obj_ext_has_tag(chunk))) {
+		union codetag_ref *ref = pcpu_obj_ext_tag(chunk, off);
 
 		alloc_tag_sub(ref, full_size, ref);
 	}
