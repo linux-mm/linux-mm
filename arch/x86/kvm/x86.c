@@ -2568,11 +2568,14 @@ void kvm_arch_vcpu_load(struct kvm_vcpu *vcpu, int cpu)
 		kvm_make_request(KVM_REQ_PMU, vcpu);
 	}
 
-	/* Address WBINVD may be executed by guest */
-	if (need_emulate_wbinvd(vcpu)) {
+	/*
+	 * Address WBINVD may be executed by guest. Track CPUs even before
+	 * non-coherent DMA is attached, as they may already hold dirty lines.
+	 */
+	if (unlikely(vcpu->cpu != cpu)) {
 		if (kvm_x86_call(has_wbinvd_exit)())
 			cpumask_set_cpu(cpu, vcpu->arch.wbinvd_dirty_mask);
-		else if (vcpu->cpu != -1 && vcpu->cpu != cpu)
+		else if (vcpu->cpu != -1 && need_emulate_wbinvd(vcpu))
 			wbinvd_on_cpu(vcpu->cpu);
 	}
 
@@ -5500,10 +5503,13 @@ static int kvm_emulate_wbinvd_noskip(struct kvm_vcpu *vcpu)
 	if (kvm_x86_call(has_wbinvd_exit)()) {
 		int cpu = get_cpu();
 
+		lockdep_assert_held(&vcpu->mutex);
 		cpumask_set_cpu(cpu, vcpu->arch.wbinvd_dirty_mask);
-		wbinvd_on_cpus_mask(vcpu->arch.wbinvd_dirty_mask);
+		cpumask_copy(vcpu->arch.wbinvd_flush_mask,
+			     vcpu->arch.wbinvd_dirty_mask);
+		cpumask_copy(vcpu->arch.wbinvd_dirty_mask, cpumask_of(cpu));
 		put_cpu();
-		cpumask_clear(vcpu->arch.wbinvd_dirty_mask);
+		wbinvd_on_cpus_mask(vcpu->arch.wbinvd_flush_mask);
 	} else
 		wbinvd();
 	return X86EMUL_CONTINUE;
@@ -9473,8 +9479,12 @@ int kvm_arch_vcpu_create(struct kvm_vcpu *vcpu)
 				GFP_KERNEL_ACCOUNT))
 		goto fail_free_mce_banks;
 
-	if (!alloc_emulate_ctxt(vcpu))
+	if (!alloc_cpumask_var(&vcpu->arch.wbinvd_flush_mask,
+			       GFP_KERNEL_ACCOUNT))
 		goto free_wbinvd_dirty_mask;
+
+	if (!alloc_emulate_ctxt(vcpu))
+		goto free_wbinvd_flush_mask;
 
 	if (!fpu_alloc_guest_fpstate(&vcpu->arch.guest_fpu)) {
 		pr_err("failed to allocate vcpu's fpu\n");
@@ -9514,6 +9524,8 @@ free_guest_fpu:
 	fpu_free_guest_fpstate(&vcpu->arch.guest_fpu);
 free_emulate_ctxt:
 	kmem_cache_free(x86_emulator_cache, vcpu->arch.emulate_ctxt);
+free_wbinvd_flush_mask:
+	free_cpumask_var(vcpu->arch.wbinvd_flush_mask);
 free_wbinvd_dirty_mask:
 	free_cpumask_var(vcpu->arch.wbinvd_dirty_mask);
 fail_free_mce_banks:
@@ -9558,6 +9570,7 @@ void kvm_arch_vcpu_destroy(struct kvm_vcpu *vcpu)
 	kvm_x86_call(vcpu_free)(vcpu);
 
 	kmem_cache_free(x86_emulator_cache, vcpu->arch.emulate_ctxt);
+	free_cpumask_var(vcpu->arch.wbinvd_flush_mask);
 	free_cpumask_var(vcpu->arch.wbinvd_dirty_mask);
 	fpu_free_guest_fpstate(&vcpu->arch.guest_fpu);
 
@@ -10718,14 +10731,24 @@ static void kvm_noncoherent_dma_assignment_start_or_stop(struct kvm *kvm)
 
 void kvm_arch_register_noncoherent_dma(struct kvm *kvm)
 {
+	if (!kvm_x86_call(has_wbinvd_exit)())
+		smp_mwait_wbinvd_disable();
 	if (atomic_inc_return(&kvm->arch.noncoherent_dma_count) == 1)
 		kvm_noncoherent_dma_assignment_start_or_stop(kvm);
 }
 
 void kvm_arch_unregister_noncoherent_dma(struct kvm *kvm)
 {
-	if (!atomic_dec_return(&kvm->arch.noncoherent_dma_count))
+	bool inhibit = !kvm_x86_call(has_wbinvd_exit)();
+
+	if (!atomic_dec_return(&kvm->arch.noncoherent_dma_count)) {
 		kvm_noncoherent_dma_assignment_start_or_stop(kvm);
+		/* Drain per-VM; lockless global 1->0 grace periods race ABA. */
+		if (inhibit && smp_mwait_wbinvd_active())
+			synchronize_rcu();
+	}
+	if (inhibit)
+		smp_mwait_wbinvd_enable();
 }
 
 bool kvm_arch_has_noncoherent_dma(struct kvm *kvm)
