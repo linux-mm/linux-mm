@@ -789,7 +789,6 @@ int folio_mc_copy(struct folio *dst, struct folio *src)
 
 	return 0;
 }
-EXPORT_SYMBOL(folio_mc_copy);
 
 int sysctl_overcommit_memory __read_mostly = OVERCOMMIT_GUESS;
 static int sysctl_overcommit_ratio __read_mostly = 50;
@@ -1131,7 +1130,6 @@ int copy_remote_vm_str(struct task_struct *tsk, unsigned long addr,
 
 	return ret;
 }
-EXPORT_SYMBOL_GPL(copy_remote_vm_str);
 
 int __weak memcmp_pages(struct page *page1, struct page *page2)
 {
@@ -1559,7 +1557,6 @@ int mmap_action_prepare(struct vm_area_desc *desc)
 	WARN_ON_ONCE(1);
 	return -EINVAL;
 }
-EXPORT_SYMBOL(mmap_action_prepare);
 
 /**
  * mmap_action_complete - Execute VMA descriptor action.
@@ -1599,7 +1596,6 @@ int mmap_action_complete(struct vm_area_struct *vma,
 
 	return mmap_action_finish(vma, action, err, is_compat);
 }
-EXPORT_SYMBOL(mmap_action_complete);
 #else
 int mmap_action_prepare(struct vm_area_desc *desc)
 {
@@ -1617,7 +1613,6 @@ int mmap_action_prepare(struct vm_area_desc *desc)
 
 	return 0;
 }
-EXPORT_SYMBOL(mmap_action_prepare);
 
 int mmap_action_complete(struct vm_area_struct *vma,
 			 struct mmap_action *action,
@@ -1641,7 +1636,6 @@ int mmap_action_complete(struct vm_area_struct *vma,
 
 	return mmap_action_finish(vma, action, err, is_compat);
 }
-EXPORT_SYMBOL(mmap_action_complete);
 #endif
 
 #ifdef CONFIG_MMU

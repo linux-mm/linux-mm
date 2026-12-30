@@ -785,7 +785,6 @@ int folio_migrate_mapping(struct address_space *mapping,
 
 	return __folio_migrate_mapping(mapping, newfolio, folio, expected_count);
 }
-EXPORT_SYMBOL(folio_migrate_mapping);
 
 /*
  * The expected number of remaining references is the same as that
@@ -915,7 +914,6 @@ void folio_migrate_flags(struct folio *newfolio, struct folio *folio)
 
 	mem_cgroup_migrate(folio, newfolio);
 }
-EXPORT_SYMBOL(folio_migrate_flags);
 
 /************************************************************
  *                    Migration functions

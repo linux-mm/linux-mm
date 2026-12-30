@@ -537,7 +537,6 @@ fail:
 
 	return NULL;
 }
-EXPORT_SYMBOL(kmem_buckets_create);
 
 /*
  * For a given kmem_cache, kmem_cache_destroy() should only be called
@@ -734,7 +733,6 @@ bool kmem_dump_obj(void *object)
 
 	return true;
 }
-EXPORT_SYMBOL_GPL(kmem_dump_obj);
 #endif
 
 /* Create a cache during boot when no slab services are available yet */

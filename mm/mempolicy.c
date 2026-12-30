@@ -389,7 +389,6 @@ int nearest_node_nodemask(int node, nodemask_t *mask)
 
 	return min_node;
 }
-EXPORT_SYMBOL_GPL(nearest_node_nodemask);
 
 struct mempolicy *get_task_policy(struct task_struct *p)
 {
@@ -409,7 +408,6 @@ struct mempolicy *get_task_policy(struct task_struct *p)
 
 	return &default_policy;
 }
-EXPORT_SYMBOL_FOR_MODULES(get_task_policy, "kvm");
 
 static const struct mempolicy_operations {
 	int (*create)(struct mempolicy *pol, const nodemask_t *nodes);

@@ -169,6 +169,8 @@ struct vma_merge_struct {
 
 };
 
+void dump_vmg(const struct vma_merge_struct *vmg, const char *reason);
+
 struct unmap_desc {
 	struct  ma_state *mas;        /* the maple state point to the first vma */
 	struct vm_area_struct *first; /* The first vma */
@@ -814,6 +816,10 @@ void __init vma_state_init(void);
 struct vm_area_struct *vm_area_alloc(struct mm_struct *mm);
 struct vm_area_struct *vm_area_dup(struct vm_area_struct *orig);
 void vm_area_free(struct vm_area_struct *vma);
+
+int mmap_action_prepare(struct vm_area_desc *desc);
+int mmap_action_complete(struct vm_area_struct *vma,
+			 struct mmap_action *action, bool is_compat);
 
 #ifdef CONFIG_MMU
 int mmap_prepare_validate(const struct vm_area_desc *orig_desc,

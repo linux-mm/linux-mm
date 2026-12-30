@@ -5607,7 +5607,6 @@ out:
 
 	return page;
 }
-EXPORT_SYMBOL(__alloc_frozen_pages_noprof);
 
 struct page *__alloc_pages_noprof(gfp_t gfp, unsigned int order,
 		int preferred_nid, nodemask_t *nodemask, unsigned int alloc_flags)
@@ -7593,7 +7592,6 @@ done:
 	undo_isolate_page_range(start, end);
 	return ret;
 }
-EXPORT_SYMBOL(alloc_contig_frozen_range_noprof);
 
 /**
  * alloc_contig_range() -- tries to allocate given range of pages
@@ -7774,7 +7772,6 @@ retry:
 	}
 	return NULL;
 }
-EXPORT_SYMBOL(alloc_contig_frozen_pages_noprof);
 
 /**
  * alloc_contig_pages() -- tries to find and allocate contiguous range of pages
@@ -7832,7 +7829,6 @@ void free_contig_frozen_range(unsigned long pfn, unsigned long nr_pages)
 
 	__free_contig_frozen_range(pfn, nr_pages);
 }
-EXPORT_SYMBOL(free_contig_frozen_range);
 
 /**
  * free_contig_range() -- free the contiguous range of pages
