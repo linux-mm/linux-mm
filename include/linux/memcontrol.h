@@ -360,7 +360,7 @@ struct mem_cgroup {
  * TODO: maybe necessary to use big numbers in big irons or dynamic based of the
  * workload.
  */
-#define MEMCG_CHARGE_BATCH 64U
+#define MEMCG_CHARGE_BATCH (SZ_256K >> PAGE_SHIFT)
 
 extern struct mem_cgroup *root_mem_cgroup;
 
