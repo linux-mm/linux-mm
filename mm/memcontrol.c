@@ -2673,6 +2673,7 @@ static u64 calculate_high_delay(unsigned int nr_pages,
 void __mem_cgroup_handle_over_high(gfp_t gfp_mask)
 {
 	u64 penalty_jiffies;
+	unsigned int batch;
 	unsigned long pflags;
 	unsigned long nr_reclaimed;
 	unsigned int nr_pages = current->memcg_nr_pages_over_high;
@@ -2719,11 +2720,16 @@ retry_reclaim:
 						swap_find_max_overage(memcg));
 
 	/*
-	 * Clamp the max delay per usermode return so as to still keep the
-	 * application moving forwards and also permit diagnostics, albeit
-	 * extremely slowly.
+	 * A task can sleep on each stock refill.  With smaller stocks,
+	 * charging MEMCG_CHARGE_BATCH pages can incur several sleeps.
+	 * Scale their cap just as we scale the delay, allowing at least
+	 * one stock refill for a charge that bypassed batching.
 	 */
-	penalty_jiffies = min(penalty_jiffies, MEMCG_MAX_HIGH_DELAY_JIFFIES);
+	batch = clamp_t(unsigned int, nr_pages, MEMCG_STOCK_HIGH,
+			MEMCG_CHARGE_BATCH);
+	penalty_jiffies = min_t(u64, penalty_jiffies,
+				DIV_ROUND_UP(MEMCG_MAX_HIGH_DELAY_JIFFIES * batch,
+					     MEMCG_CHARGE_BATCH));
 
 	/*
 	 * Don't sleep if the amount of jiffies this memcg owes us is so low
