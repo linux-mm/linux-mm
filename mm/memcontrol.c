@@ -2104,9 +2104,14 @@ void mem_cgroup_print_oom_group(struct mem_cgroup *memcg)
  * Watermarks for a charge stock slot, in the spirit of pcp->high and
  * pcp->batch: MEMCG_STOCK_HIGH is the high watermark at which a slot is
  * trimmed, and it is trimmed down to MEMCG_STOCK_LOW rather than emptied.
+ *
+ * A slot's charge is in memory.current but is not in use, and every CPU can
+ * hold one for the same memcg. So size the slot in bytes: 256KB, which is
+ * MEMCG_CHARGE_BATCH pages when pages are 4K. MEMCG_STOCK_LOW must not be
+ * zero.
  */
-#define MEMCG_STOCK_LOW		(MEMCG_CHARGE_BATCH / 2)
-#define MEMCG_STOCK_HIGH	(MEMCG_CHARGE_BATCH)
+#define MEMCG_STOCK_HIGH	MAX(SZ_256K >> PAGE_SHIFT, 2U)
+#define MEMCG_STOCK_LOW		(MEMCG_STOCK_HIGH / 2)
 
 #define FLUSHING_CACHED_CHARGE	0
 struct memcg_stock_pcp {
@@ -2177,7 +2182,7 @@ static bool obj_stock_flush_required(struct obj_stock_pcp *stock,
  *
  * Consume the cached charge if enough nr_pages are present otherwise return
  * failure. Also return failure for charge request larger than
- * MEMCG_CHARGE_BATCH or if the local lock is already taken.
+ * MEMCG_STOCK_HIGH or if the local lock is already taken.
  *
  * returns true if successful, false otherwise.
  */
@@ -2188,7 +2193,7 @@ static bool consume_stock(struct mem_cgroup *memcg, unsigned int nr_pages)
 	bool ret = false;
 	int i;
 
-	if (unlikely(nr_pages > MEMCG_CHARGE_BATCH ||
+	if (unlikely(nr_pages > MEMCG_STOCK_HIGH ||
 		     !local_trylock(&memcg_stock.lock)))
 		return ret;
 
@@ -2304,7 +2309,7 @@ static void refill_stock(struct mem_cgroup *memcg, unsigned int nr_pages)
 
 	VM_WARN_ON_ONCE(mem_cgroup_is_root(memcg));
 
-	if (unlikely(nr_pages > MEMCG_CHARGE_BATCH ||
+	if (unlikely(nr_pages > MEMCG_STOCK_HIGH ||
 		     !local_trylock(&memcg_stock.lock))) {
 		/*
 		 * In case of larger than batch refill or unlikely failure to
@@ -2408,14 +2413,15 @@ static bool schedule_drain_work(int cpu, struct work_struct *work)
 /*
  * Drains all per-CPU charge caches for given root_memcg resp. subtree
  * of the hierarchy under it.
+ * Returns false if bailed out due to contention.
  */
-void drain_all_stock(struct mem_cgroup *root_memcg)
+bool drain_all_stock(struct mem_cgroup *root_memcg)
 {
 	int cpu, curcpu;
 
 	/* If someone's already draining, avoid adding running more workers. */
 	if (!mutex_trylock(&percpu_charge_mutex))
-		return;
+		return false;
 	/*
 	 * Notify other cpus that system-wide "drain" is running
 	 * We do not care about races with the cpu hotplug because cpu down
@@ -2452,6 +2458,8 @@ void drain_all_stock(struct mem_cgroup *root_memcg)
 	}
 	migrate_enable();
 	mutex_unlock(&percpu_charge_mutex);
+
+	return true;
 }
 
 static int memcg_hotplug_cpu_dead(unsigned int cpu)
@@ -2665,6 +2673,7 @@ static u64 calculate_high_delay(unsigned int nr_pages,
 void __mem_cgroup_handle_over_high(gfp_t gfp_mask)
 {
 	u64 penalty_jiffies;
+	unsigned int batch;
 	unsigned long pflags;
 	unsigned long nr_reclaimed;
 	unsigned int nr_pages = current->memcg_nr_pages_over_high;
@@ -2711,11 +2720,16 @@ retry_reclaim:
 						swap_find_max_overage(memcg));
 
 	/*
-	 * Clamp the max delay per usermode return so as to still keep the
-	 * application moving forwards and also permit diagnostics, albeit
-	 * extremely slowly.
+	 * A task can sleep on each stock refill.  With smaller stocks,
+	 * charging MEMCG_CHARGE_BATCH pages can incur several sleeps.
+	 * Scale their cap just as we scale the delay, allowing at least
+	 * one stock refill for a charge that bypassed batching.
 	 */
-	penalty_jiffies = min(penalty_jiffies, MEMCG_MAX_HIGH_DELAY_JIFFIES);
+	batch = clamp_t(unsigned int, nr_pages, MEMCG_STOCK_HIGH,
+			MEMCG_CHARGE_BATCH);
+	penalty_jiffies = min_t(u64, penalty_jiffies,
+				DIV_ROUND_UP(MEMCG_MAX_HIGH_DELAY_JIFFIES * batch,
+					     MEMCG_CHARGE_BATCH));
 
 	/*
 	 * Don't sleep if the amount of jiffies this memcg owes us is so low
@@ -2822,7 +2836,7 @@ static void memcg_enforce_high(struct mem_cgroup *memcg, unsigned int nr_pages,
 static int try_charge_memcg(struct mem_cgroup *memcg, gfp_t gfp_mask,
 			    unsigned int nr_pages)
 {
-	unsigned int batch = max(MEMCG_CHARGE_BATCH, nr_pages);
+	unsigned int batch = max(MEMCG_STOCK_HIGH, nr_pages);
 	int nr_retries = MAX_RECLAIM_RETRIES;
 	struct mem_cgroup *mem_over_limit;
 	struct page_counter *counter;
@@ -2906,8 +2920,7 @@ retry:
 	if (mem_cgroup_margin(mem_over_limit) >= nr_pages)
 		goto retry;
 
-	if (!drained) {
-		drain_all_stock(mem_over_limit);
+	if (!drained && drain_all_stock(mem_over_limit)) {
 		drained = true;
 		goto retry;
 	}
@@ -5059,8 +5072,7 @@ static ssize_t memory_high_write(struct kernfs_open_file *of,
 		if (memcg_is_dying(memcg))
 			break;
 
-		if (!drained) {
-			drain_all_stock(memcg);
+		if (!drained && drain_all_stock(memcg)) {
 			drained = true;
 			continue;
 		}
@@ -5117,8 +5129,7 @@ static ssize_t memory_max_write(struct kernfs_open_file *of,
 		if (memcg_is_dying(memcg))
 			break;
 
-		if (!drained) {
-			drain_all_stock(memcg);
+		if (!drained && drain_all_stock(memcg)) {
 			drained = true;
 			continue;
 		}
@@ -6031,7 +6042,7 @@ int __init mem_cgroup_init(void)
 	cpuhp_setup_state_nocalls(CPUHP_MM_MEMCQ_DEAD, "mm/memctrl:dead", NULL,
 				  memcg_hotplug_cpu_dead);
 
-	memcg_wq = alloc_workqueue("memcg", WQ_PERCPU, 0);
+	memcg_wq = alloc_workqueue("memcg", WQ_PERCPU|WQ_MEM_RECLAIM, 0);
 	WARN_ON(!memcg_wq);
 
 	for_each_possible_cpu(cpu) {

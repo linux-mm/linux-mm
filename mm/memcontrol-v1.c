@@ -1463,8 +1463,7 @@ static int mem_cgroup_resize_max(struct mem_cgroup *memcg,
 		if (memcg_is_dying(memcg))
 			break;
 
-		if (!drained) {
-			drain_all_stock(memcg);
+		if (!drained && drain_all_stock(memcg)) {
 			drained = true;
 			continue;
 		}
