@@ -213,7 +213,7 @@ struct vm_stack {
 	struct vm_struct *stack_vm_area;
 };
 
-static struct vm_struct *alloc_thread_stack_node_from_cache(struct task_struct *tsk, int node)
+static struct vm_struct *alloc_thread_stack_node_from_cache(int node)
 {
 	struct vm_struct *vm_area;
 	unsigned int i;
@@ -336,7 +336,7 @@ static int alloc_thread_stack_node(struct task_struct *tsk, int node)
 	struct vm_struct *vm_area;
 	void *stack;
 
-	vm_area = alloc_thread_stack_node_from_cache(tsk, node);
+	vm_area = alloc_thread_stack_node_from_cache(node);
 	if (vm_area) {
 		if (memcg_charge_kernel_stack(vm_area)) {
 			vfree(vm_area->addr);
@@ -796,7 +796,7 @@ void __init __weak arch_task_cache_init(void) { }
 /*
  * set_max_threads
  */
-static void __init set_max_threads(unsigned int max_threads_suggested)
+static void __init set_max_threads(void)
 {
 	u64 threads;
 	unsigned long nr_pages = memblock_estimated_nr_free_pages();
@@ -810,9 +810,6 @@ static void __init set_max_threads(unsigned int max_threads_suggested)
 	else
 		threads = div64_u64((u64) nr_pages * (u64) PAGE_SIZE,
 				    (u64) THREAD_SIZE * 8UL);
-
-	if (threads > max_threads_suggested)
-		threads = max_threads_suggested;
 
 	max_threads = clamp_t(u64, threads, MIN_THREADS, MAX_THREADS);
 }
@@ -857,7 +854,7 @@ void __init fork_init(void)
 	/* do the arch specific task caches init */
 	arch_task_cache_init();
 
-	set_max_threads(MAX_THREADS);
+	set_max_threads();
 
 	init_task.signal->rlim[RLIMIT_NPROC].rlim_cur = max_threads/2;
 	init_task.signal->rlim[RLIMIT_NPROC].rlim_max = max_threads/2;
